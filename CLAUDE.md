@@ -28,6 +28,14 @@ and you have shown the output. "Should work" is not done.
 - Subject line in the imperative mood ("add", not "added") and under 72 characters.
 - The `.githooks/commit-msg` hook enforces the format.
 
+## Tasks
+- GitHub issues in `mikefodor/LoadBalancer` are the source of truth for work.
+- Only pick up issues labeled `status:ready`. Leave `status:blocked` and `needs:design` issues alone.
+- One branch per issue, named `<type>/<issue-number>-<short-slug>` (e.g. `feat/12-round-robin`).
+- The PR description includes `Closes #N`.
+- Before calling an issue done, check every acceptance criterion and show the output of
+  its "How to verify" commands.
+
 ## Workflow
 - Work on a branch, never commit directly to `main`.
 - Claude writes the code; a separate agent reviews it before merge.
