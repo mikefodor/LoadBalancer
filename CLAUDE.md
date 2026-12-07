@@ -22,6 +22,12 @@ and you have shown the output. "Should work" is not done.
 - Anything shared across goroutines must be safe under `-race`.
 - Design decisions live in `ARCHITECTURE.md`; update it when the design changes.
 
+## Commits
+- Use Conventional Commits: `type(optional-scope)!: description`.
+- Allowed types: feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert.
+- Subject line in the imperative mood ("add", not "added") and under 72 characters.
+- The `.githooks/commit-msg` hook enforces the format.
+
 ## Workflow
 - Work on a branch, never commit directly to `main`.
 - Claude writes the code; a separate agent reviews it before merge.

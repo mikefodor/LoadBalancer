@@ -1,0 +1,31 @@
+#!/bin/sh
+# commit-msg hook: enforce Conventional Commits (https://www.conventionalcommits.org).
+# Enable once per clone with: git config core.hooksPath .githooks
+
+msg_file="$1"
+
+# First line of the message, ignoring git's comment lines.
+subject=$(grep -v '^#' "$msg_file" | head -n 1)
+
+# Let merge commits and autosquash commits through.
+case "$subject" in
+	"Merge "* | "fixup! "* | "squash! "* | "amend! "*) exit 0 ;;
+esac
+
+types='feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert'
+pattern="^($types)(\([^()]+\))?!?: [^ ].*"
+
+if printf '%s\n' "$subject" | grep -Eq "$pattern"; then
+	exit 0
+fi
+
+cat >&2 <<EOF
+commit-msg: subject line is not a Conventional Commit:
+
+    $subject
+
+Expected:  type(optional-scope)!: description
+Types:     feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert
+Example:   feat(proxy): add round-robin backend selection
+EOF
+exit 1
