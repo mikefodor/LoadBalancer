@@ -7,9 +7,9 @@ msg_file="$1"
 # First line of the message, ignoring git's comment lines.
 subject=$(grep -v '^#' "$msg_file" | head -n 1)
 
-# Let merge commits and autosquash commits through.
+# Let merge commits, autosquash commits and git's default revert subject through.
 case "$subject" in
-	"Merge "* | "fixup! "* | "squash! "* | "amend! "*) exit 0 ;;
+	"Merge "* | "fixup! "* | "squash! "* | "amend! "* | 'Revert "'*) exit 0 ;;
 esac
 
 types='feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert'
