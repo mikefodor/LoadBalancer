@@ -5,6 +5,16 @@ on:
     # "edited" re-runs the checks when the PR title changes; squash-merging
     # makes that title the commit message on main.
     types: [opened, synchronize, reopened, edited]
+  # Branch protection isn't available for this repo, so direct pushes and
+  # merges to main are checked after the fact.
+  push:
+    branches: [main]
+
+# A newer run for the same PR cancels the older one. Runs on main are never
+# cancelled, so every commit there gets a result.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -37,7 +47,11 @@ jobs:
 
   commits:
     name: Conventional Commits
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    env:
+      # Reject the merge/fixup/revert subjects the hook allows locally.
+      COMMIT_MSG_STRICT: "1"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -50,12 +64,18 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          # Assign first: a failure inside $(...) in a for list is ignored.
+          shas=$(git log --no-merges --format=%H "$BASE_SHA..$HEAD_SHA") || exit 1
+          if [ -z "$shas" ]; then
+            echo "::error::no non-merge commits in $BASE_SHA..$HEAD_SHA"
+            exit 1
+          fi
           msg=$(mktemp)
           failed=0
-          for sha in $(git log --no-merges --format=%H "$BASE_SHA..$HEAD_SHA"); do
+          for sha in $shas; do
             git log -1 --format=%B "$sha" > "$msg"
             if ! .githooks/commit-msg "$msg"; then
-              echo "::error::commit $sha is not a Conventional Commit"
+              echo "::error::commit $sha failed the commit-msg check"
               failed=1
             fi
           done
@@ -64,10 +84,12 @@ jobs:
       - name: PR title
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
+          # Squash-merging appends " (#N)", so check the subject as it lands on main.
           msg=$(mktemp)
-          printf '%s\n' "$PR_TITLE" > "$msg"
+          printf '%s (#%s)\n' "$PR_TITLE" "$PR_NUMBER" > "$msg"
           if ! .githooks/commit-msg "$msg"; then
-            echo "::error::PR title is not a Conventional Commit"
+            echo "::error::PR title failed the commit-msg check"
             exit 1
           fi
