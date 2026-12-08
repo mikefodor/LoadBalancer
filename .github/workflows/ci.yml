@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  pull_request:
+    # "edited" re-runs the checks when the PR title changes; squash-merging
+    # makes that title the commit message on main.
+    types: [opened, synchronize, reopened, edited]
+  # Branch protection isn't available for this repo, so direct pushes and
+  # merges to main are checked after the fact.
+  push:
+    branches: [main]
+
+# A newer run for the same PR cancels the older one. Runs on main are never
+# cancelled, so every commit there gets a result.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    name: Format, vet, test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "These files are not gofmt-formatted:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test -race
+        run: go test -race ./...
+
+  commits:
+    name: Conventional Commits
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    env:
+      # Reject the merge/fixup/revert subjects the hook allows locally.
+      COMMIT_MSG_STRICT: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # .githooks/commit-msg is the only place the message pattern lives.
+      # Untrusted values reach the shell through env, never ${{ }} inside run.
+      - name: Commit messages
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Assign first: a failure inside $(...) in a for list is ignored.
+          shas=$(git log --no-merges --format=%H "$BASE_SHA..$HEAD_SHA") || exit 1
+          if [ -z "$shas" ]; then
+            echo "::error::no non-merge commits in $BASE_SHA..$HEAD_SHA"
+            exit 1
+          fi
+          msg=$(mktemp)
+          failed=0
+          for sha in $shas; do
+            git log -1 --format=%B "$sha" > "$msg"
+            if ! .githooks/commit-msg "$msg"; then
+              echo "::error::commit $sha failed the commit-msg check"
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+      - name: PR title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          # Squash-merging appends " (#N)", so check the subject as it lands on main.
+          msg=$(mktemp)
+          printf '%s (#%s)\n' "$PR_TITLE" "$PR_NUMBER" > "$msg"
+          if ! .githooks/commit-msg "$msg"; then
+            echo "::error::PR title failed the commit-msg check"
+            exit 1
+          fi
