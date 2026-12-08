@@ -13,7 +13,9 @@ An HTTP (L7) reverse proxy that:
 - shuts down gracefully, letting in-flight requests finish;
 - sets `X-Forwarded-For` and `X-Forwarded-Host`.
 
-**Not in v1:** TLS, TCP (L4) routing, sticky sessions, config reload, metrics.
+**Not in v1:** TLS, TCP (L4) routing, sticky sessions, config reload, metrics, retrying a failed
+request on another backend, and connection upgrades (WebSocket, h2c). The designs for retries and
+upgrades are kept in §10, so a later version can pick them up.
 
 Constraints: standard library only, a pluggable balancing strategy (least-connections and weighted
 come next, TCP later), and everything testable with `net/http/httptest`.
@@ -29,7 +31,7 @@ Module path: `github.com/mikefodor/LoadBalancer`.
 | `internal/backend` | `Backend` (URL plus health flag) and `Pool`. |
 | `internal/balancer` | `Balancer` interface and `RoundRobin`. |
 | `internal/health` | Active health `Checker`: startup round, then periodic probes. |
-| `internal/proxy` | The `http.Handler`: pick, forward, retry, map errors. |
+| `internal/proxy` | The `http.Handler`: pick, forward, map errors. |
 | `internal/server` | HTTP serving: `Run(ctx, ln, h, opts)` serves `h` on `ln` until ctx is canceled, then drains. |
 | `internal/testutil` | Test helpers, such as `WaitFor`. |
 
@@ -72,8 +74,8 @@ func (b *Backend) SetHealthy(v bool)
 // Pool is immutable after construction (no config reload in v1).
 type Pool struct{ all []*Backend }
 
-// Healthy returns a fresh slice of healthy backends, minus any in exclude.
-func (p *Pool) Healthy(exclude ...*Backend) []*Backend
+// Healthy returns a fresh slice of the healthy backends.
+func (p *Pool) Healthy() []*Backend
 func (p *Pool) All() []*Backend
 
 // package balancer
@@ -102,8 +104,8 @@ like round-robin, return a no-op.
 
 | Option | Pros | Cons |
 |---|---|---|
-| **A. Pool filters; the strategy picks from what it's given** (chosen) | Health logic lives in one place. Strategies are easy to table-test. Excluding already-tried backends on retry is free. | Round-robin over a filtered list shifts slightly when the healthy set changes. |
-| B. Each strategy owns the list and checks health itself | Each strategy can keep stable internal indexes. | Every strategy duplicates the health and exclude logic. |
+| **A. Pool filters; the strategy picks from what it's given** (chosen) | Health logic lives in one place. Strategies are easy to table-test. A later retry feature can exclude already-tried backends in the same place (§10). | Round-robin over a filtered list shifts slightly when the healthy set changes. |
+| B. Each strategy owns the list and checks health itself | Each strategy can keep stable internal indexes. | Every strategy duplicates the health logic. |
 
 `Pick` deliberately takes no `*http.Request`, so the same strategies can serve TCP routing later.
 A request-aware strategy (hashing, sticky sessions) would be a separate, optional interface.
@@ -134,7 +136,6 @@ instead of being silently ignored.
     "rise": 2,
     "fall": 3
   },
-  "max_attempts": 3,
   "timeouts": {
     "dial": "500ms",
     "response_header": "30s",
@@ -160,10 +161,13 @@ instead of being silently ignored.
   query and no fragment, and no duplicates. Rejecting paths keeps request and probe URL building
   unambiguous.
 - **Other rules:** durations > 0, `rise` ≥ 1, `fall` ≥ 1, `health_check.timeout` <
-  `health_check.interval`, `max_attempts` ≥ 1.
+  `health_check.interval`.
 - Every other field has a default: the values shown above.
 
 ## 5. Request flow
+
+Each request is forwarded to exactly one backend. v1 does not retry a failed request on another
+backend.
 
 ```mermaid
 sequenceDiagram
@@ -177,28 +181,27 @@ sequenceDiagram
 
     C->>S: HTTP request on listen port
     S->>H: ServeHTTP(w, r)
-    loop up to max_attempts
-        H->>P: Healthy(tried...)
-        alt no candidates
-            H-->>C: 503 (first attempt) / 502 (after failed attempts)
-        end
+    Note over H: drop any Upgrade header (no upgrades in v1)
+    H->>P: Healthy()
+    alt no healthy backends
+        H-->>C: 503
+    else
         H->>B: Pick(candidates)
         B-->>H: backend b, done
-        H->>RP: ServeHTTP(w, r) with a fresh error slot
+        H->>RP: ServeHTTP(w, r)
         RP->>BE: forwarded request (Rewrite sets URL, Host, XFF, XFH)
         alt response received
             BE-->>RP: response
             RP-->>C: streamed response
-        else dial failure and request is retry-safe
-            RP-->>H: error recorded, nothing written
-            Note over H: add b to tried, next attempt
-        else other error
-            RP-->>H: error recorded
-            H-->>C: 502 / 504 (only if nothing was written yet)
+        else round trip fails
+            RP-->>C: ErrorHandler writes 502 / 504 (nothing if the client is gone)
         end
-        Note over H: done() runs exactly once per attempt, via defer, on every path
+        Note over H: done() runs exactly once, via defer, on every path
     end
 ```
+
+`proxy.Handler` calls `defer done()` before handing the request to ReverseProxy, so `done` runs
+even when ReverseProxy panics with `http.ErrAbortHandler` on a response cut off mid-stream.
 
 ### Forwarding
 
@@ -222,6 +225,25 @@ Rewrite: func(pr *httputil.ProxyRequest) {
 - **Host header:** backends receive their own host (`SetURL`'s behavior, and nginx's default). The
   client's original host arrives in `X-Forwarded-Host`.
 
+### Connection upgrades are ignored in v1
+
+ReverseProxy proxies protocol upgrades (WebSocket, h2c) by default: it hijacks the client
+connection and pipes bytes both ways. v1 turns that off. Before forwarding, `proxy.Handler` makes a
+shallow copy of the request with cloned headers and deletes `Upgrade` from the copy. ReverseProxy
+decides whether a request is an upgrade from that header, so it then forwards a plain request.
+
+- This is allowed by HTTP: a server may ignore `Upgrade` and answer normally (RFC 9110 §7.8).
+  Plain clients are unaffected; for example, curl's `--http2` upgrade attempt on an `http://` URL
+  falls back to HTTP/1.1. A WebSocket client gets the backend's ordinary response to a plain
+  request (typically 400 or 426), and its handshake fails.
+- Ignoring the header was chosen over rejecting upgrade requests with an error. Rejecting would
+  break clients like curl that offer an upgrade but don't need it.
+- If a backend answers `101 Switching Protocols` anyway, ReverseProxy sees that no upgrade was
+  requested and calls `ErrorHandler`, so the client gets a 502.
+- The payoff: ReverseProxy never hijacks a connection in v1. `ErrorHandler` therefore only runs
+  before anything has been written to the client, so it can write the error response directly
+  without a response-writer wrapper, and graceful shutdown drains every connection (§8).
+
 ### Transport
 
 The transport is built from scratch, not cloned from `http.DefaultTransport`, so every setting is
@@ -229,7 +251,7 @@ deliberate:
 
 | Field | Value | Why |
 |---|---|---|
-| `Proxy` | `nil` | Ignore `HTTP_PROXY` from the environment. With a proxy, dial errors report as `Op == "proxyconnect"`, which would silently disable retry. |
+| `Proxy` | `nil` | Ignore `HTTP_PROXY` from the environment, so traffic goes straight to the backends. With a proxy, dial errors would also report as `Op == "proxyconnect"`, which breaks error classification (and a later retry feature). |
 | `DialContext` | `net.Dialer{Timeout: timeouts.dial, KeepAlive: 30s}`, overridable through `proxy.Options.DialContext` | Bounded connect time; dead peers are detected. The override exists so tests can inject a dialer that returns synthetic dial errors (§9). |
 | `MaxIdleConnsPerHost` | 64 | The default of 2 closes most connections after one use under concurrency. |
 | `MaxIdleConns` | 0 (no total cap) | The per-backend cap is the limit that matters. |
@@ -241,64 +263,23 @@ deliberate:
 
 The health checker uses its own transport with the same `Proxy: nil` rule (§6).
 
-### Retry
+### Error mapping
 
-v1 retries only when it is provably safe:
-
-- the error is a dial failure (`errors.As` to `*net.OpError` with `Op == "dial"`: connection refused
-  or dial timeout), so the backend never saw the request;
-- the method is idempotent per RFC 9110 (GET, HEAD, OPTIONS, TRACE, PUT, DELETE). A dial failure
-  already means the backend never saw the request, so the method check is a second line of
-  defense: if an error were ever misclassified as a dial failure, retrying would still be harmless;
-- the request has no body (`r.Body == http.NoBody`);
-- attempts so far < `max_attempts`, and an untried healthy backend remains.
-
-Each attempt runs in its own closure with `defer done()`, so `done` runs even when ReverseProxy
-panics with `http.ErrAbortHandler` on a response cut off mid-stream. A plain `defer` in the loop
-would hold every attempt's `done` until the handler returned.
-
-#### Trade-off: how to retry with `httputil.ReverseProxy`
-
-| Option | Pros | Cons |
-|---|---|---|
-| **A. Per-attempt error recorder** (chosen) | ReverseProxy stays stock. The decision logic lives in a plain loop that is easy to test. | Needs a small context-carried slot and a response-writer wrapper. |
-| B. Custom `RoundTripper` that swaps the backend mid-flight | Retry is invisible to the handler. | The URL and headers were already rewritten for the first backend, so it fights ReverseProxy and hides the decision. |
-
-With A:
-
-- **A fresh error slot per attempt.** Each attempt runs with a new slot in its request context
-  (`r.WithContext`). ReverseProxy's `ErrorHandler` stores its error there instead of writing a 502.
-  Reusing one slot would let attempt 1's error survive a successful attempt 2, and the loop would
-  then write a second response.
-- **A response-writer wrapper** records whether the response was started or the connection was
-  hijacked (WebSocket and other upgrades). ReverseProxy still calls `ErrorHandler` after it has
-  taken over the connection, for example when writing the 101 response fails. In that case the
-  handler must write nothing. Three details matter:
-  - **It implements `Hijack` itself** and records the hijack there. ReverseProxy hijacks and flushes
-    through `http.NewResponseController`, which uses the wrapper's own method if it has one and
-    otherwise follows `Unwrap()` to the real writer. A wrapper with only `Unwrap` would let the
-    hijack bypass the record.
-  - **It implements `Unwrap()`**, so flushing (streaming, SSE) and other optional interfaces reach
-    the real writer. A wrapper with neither method would break upgrades and buffer streams.
-  - **Only a status of 200 or more marks the response as started.** ReverseProxy forwards 1xx
-    responses (e.g. 103 Early Hints) through `WriteHeader`. If a 1xx counted, an attempt that then
-    failed would write nothing, and `net/http` would send an empty 200.
-- When the round trip fails, `ErrorHandler` runs before anything has been written to the client, so
-  a dial failure can always be retried safely.
-
-### Error mapping (after retries are exhausted or not allowed)
-
-Checked in this order:
+ReverseProxy calls `ErrorHandler` when the round trip to the backend fails. In v1 that is always
+before anything has been written to the client: errors after the response has started abort the
+connection instead (§7), and there are no upgrades. `ErrorHandler` checks, in this order:
 
 1. The client went away (`r.Context().Err() != nil`): write nothing, log at debug.
-2. The response was already started or the connection hijacked: write nothing, log the error.
-3. Dial failure, refused or timed out: **502**. The backend is unreachable, which is a bad gateway,
-   not a slow one.
-4. Timeout after the connection was made (`net.Error` with `Timeout()`, which includes
+2. Dial failure (`errors.As` to `*net.OpError` with `Op == "dial"`), refused or timed out: **502**.
+   The backend is unreachable, which is a bad gateway, not a slow one.
+3. Timeout after the connection was made (`net.Error` with `Timeout()`, which includes
    `ResponseHeaderTimeout`, or `context.DeadlineExceeded`): **504**.
-5. Anything else: **502**.
+4. Anything else: **502**.
 
-No healthy backend at all on the first attempt: **503**.
+No healthy backend at all: **503**, written by `proxy.Handler` before any backend is picked.
+
+A 1xx response (e.g. 103 Early Hints) that ReverseProxy forwarded before the failure does not
+count as a started response, so `ErrorHandler` can still write the 502 or 504.
 
 ## 6. Backend state and health checks under concurrency
 
@@ -355,9 +336,9 @@ and must then pass `rise` consecutive probes.
   (`Init` before serving starts, then that backend's goroutine) and many readers (request
   goroutines). Transitions are logged with `log/slog`.
 - `RoundRobin` is lock-free: one `atomic.Uint64` add per pick.
-- Races are accepted. A request can pick a backend in the instant before it turns unhealthy.
-  Dial-failure retry covers the common case (the backend is gone); other cases return 502. The
-  design does not attempt strict linearizability between health state and routing.
+- Races are accepted. A request can pick a backend in the instant before it turns unhealthy; that
+  request gets a 502 or 504. The design does not attempt strict linearizability between health state
+  and routing.
 - `Checker.Run(ctx)` blocks until ctx is canceled and all probe goroutines have exited
   (`sync.WaitGroup`), so tests can prove there are no leaked goroutines.
 
@@ -366,15 +347,17 @@ and must then pass `rise` consecutive probes.
 | Condition | Behavior | Client sees |
 |---|---|---|
 | No healthy backends (at startup, or all down) | No forwarding attempt. No fail-open: we never route to backends we believe are down. | 503 |
-| Backend refuses the connection or the dial times out | Retry on another healthy backend if retry-safe. Until health checks mark a silent backend down (up to `fall × interval`, 15s by default), each request routed to it loses one `dial` timeout (500ms by default) before the retry goes elsewhere. Up to `max_attempts × dial` (1.5s) only if several backends are silent at once. | Response from another backend, else 502 |
-| Backend accepts but sends no headers within `response_header` | No retry (the backend may have acted) | 504 |
+| Backend refuses the connection | No retry in v1 | 502 |
+| Backend stops answering (dial times out) | No retry in v1. Until health checks mark it down (up to `fall × interval`, 15s by default), every request routed to it waits one `dial` timeout (500ms by default) and fails. With N backends, that is about 1 in N requests during that window. | 502 after 500ms |
+| Backend accepts but sends no headers within `response_header` | No retry | 504 |
 | Backend returns a 5xx | Passed through unchanged; only the health check judges health. A backend that fails every real request while its health endpoint stays green stays in rotation (see §10). | The backend's 5xx |
 | Backend dies mid-response | ReverseProxy aborts with `http.ErrAbortHandler`, and `http.Server` drops the connection | Truncated response or reset connection |
 | Client disconnects | Request context canceled, which cancels the outbound request | Nothing |
+| Client asks to upgrade (WebSocket, h2c) | `Upgrade` header dropped; the backend sees a plain request (§5) | The backend's normal response; a WebSocket handshake fails |
+| Backend answers 101 without being asked to upgrade | ReverseProxy rejects the switch and calls `ErrorHandler` | 502 |
 | Health endpoint redirects (3xx) or requires auth (401) | Counted as a failure; the status is logged | 503 if it applies to every backend |
 | Health endpoint flaps | The `rise` and `fall` thresholds damp it | Stable routing |
 | Health probe hangs | Per-probe timeout counts as a failure | Nothing |
-| Upgraded connection (e.g. WebSocket) during shutdown | Not drained: `http.Server.Shutdown` doesn't track hijacked connections. They close when the process exits. | Connection closed |
 | Invalid config | Exit non-zero before listening, with an error naming the field | Nothing |
 | Listen port in use | Exit non-zero | Nothing |
 | Shutdown exceeds `shutdown_timeout` | `srv.Close()` forcibly closes the remaining connections; exit non-zero | Reset connection |
@@ -431,8 +414,10 @@ sequenceDiagram
   waiting out the drain.
 - The shutdown deadline is derived from `context.WithoutCancel(ctx)`. Deriving it from the
   already-canceled signal context would make `Shutdown` return at once without draining anything.
-- The health checker has its own context, canceled only **after** the drain, so retries during the
-  drain still see current health.
+- The health checker has its own context, canceled only **after** the drain, so requests during the
+  drain are still routed by current health.
+- Because v1 never hijacks connections (no upgrades, §5), `Shutdown` tracks and drains every
+  connection.
 - `http.Server` sets `ReadHeaderTimeout` (slow-header protection) and `IdleTimeout`. There is
   deliberately no overall `WriteTimeout`, because it would cut off long or streaming responses.
 
@@ -449,10 +434,10 @@ Everything runs under `go test -race`. Nothing uses `time.Sleep` to wait for sta
 | Package | What is tested |
 |---|---|
 | `config` | Table tests: valid file, defaults applied, unknown field, missing `health_check.path`, health path without a leading `/` or with `?` or `#`, backend URL with a path, query or fragment, bad duration, each validation rule. |
-| `backend` | `Pool.Healthy` filtering, with and without exclusions. |
+| `backend` | `Pool.Healthy` filtering. |
 | `balancer` | Table tests for rotation order. N goroutines calling `Pick` concurrently produce an even distribution (±1). `done` is safe to call. |
 | `health` | **State machine** under `synctest.Test` with a fake `probe` func the test controls: startup pass leads to healthy, startup fail leads to unhealthy, then `rise` and `fall` transitions as fake time advances. `Run` returns after cancel. **Single HTTP probe** against `httptest`: 2xx passes; 5xx, 3xx (not followed), timeout and connection refused fail; the probe URL is joined correctly. **`Init` timing** under `synctest`, with a fake probe that blocks until its context is canceled: `Init` returns after exactly one probe timeout and leaves the backend unhealthy. |
-| `proxy` | The fake backend sends each received request to a channel. Assert XFF appended to an existing chain, XFH equals the original Host, the backend receives its own host as Host, and path and query pass through. Round-robin across two backends; `done` is called once per attempt, including on panic. **Error classification** uses an injected dialer that returns a synthetic `*net.OpError{Op: "dial"}`: GET retries and succeeds on the next backend; POST gets 502 without retry; a dial timeout maps to 502. One end-to-end test uses a real started-then-closed `httptest.Server` for "connection refused"; there is a rare chance another test grabs the same port. All unhealthy gives 503. The 504 backend blocks until `r.Context().Done()`, so `httptest.Server.Close` (which waits for handlers) doesn't hang. A stale error from attempt 1 never produces a second response after attempt 2 succeeds. **Wrapper:** a WebSocket upgrade through the wrapper is recorded as hijacked, and a failure after it writes nothing; an SSE backend's events reach the client as they are flushed, not buffered; a 103 followed by a dial failure still produces a 502, not an empty 200. PUT and DELETE without a body are retried; POST is not. |
+| `proxy` | The fake backend sends each received request to a channel. Assert XFF appended to an existing chain, XFH equals the original Host, the backend receives its own host as Host, and path and query pass through. Round-robin across two backends; `done` is called exactly once per request, including on panic. **Error classification** uses an injected dialer that returns a synthetic `*net.OpError{Op: "dial"}`: refused and dial timeout both map to 502, with no second backend contacted. One end-to-end test uses a real started-then-closed `httptest.Server` for "connection refused"; there is a rare chance another test grabs the same port. All unhealthy gives 503. The 504 backend blocks until `r.Context().Done()`, so `httptest.Server.Close` (which waits for handlers) doesn't hang. A canceled client gets nothing written. A 103 followed by a failure still produces a 502. **Upgrades:** a request with `Connection: Upgrade` and `Upgrade: websocket` reaches the backend without the `Upgrade` header and no connection is hijacked; a backend that answers 101 anyway produces a 502. |
 | `server` | A backend blocks on a channel. Start a request, cancel ctx, assert new connections are refused, unblock, assert the in-flight request got 200 and `Run` returned nil. A second case asserts a forced close and an error after `shutdown_timeout`. |
 | `cmd/lb` | `run` with a temp config listening on `127.0.0.1:0`; the test learns the real address through `onListening`. Assert the startup round finishes before the port accepts, and the checker stops after the server drains. |
 
@@ -474,12 +459,67 @@ Everything runs under `go test -race`. Nothing uses `time.Sleep` to wait for sta
 - **TCP health checks:** promote the `probe` func field to an exported `Prober` interface, with HTTP
   and TCP-connect implementations, and let `cmd/lb` choose one from config.
 
+### Retry on another backend (designed, deferred from v1)
+
+The design was reviewed and is ready to build. The main benefit: a request routed to a backend that
+just went silent goes to another backend instead of returning 502.
+
+- **When to retry:** only when all of these hold.
+  - The error is a dial failure (`*net.OpError` with `Op == "dial"`, refused or dial timeout), so
+    the backend never saw the request.
+  - The method is idempotent per RFC 9110 (GET, HEAD, OPTIONS, TRACE, PUT, DELETE). A dial failure
+    already means the backend never saw the request, so this is a second line of defense: if an
+    error were ever misclassified, retrying would still be harmless.
+  - The request has no body (`r.Body == http.NoBody`).
+  - Attempts so far are below a new `max_attempts` config field (≥ 1, default 3), and an untried
+    healthy backend remains.
+- **Pool:** `Healthy(exclude ...*Backend)` skips backends already tried for this request.
+- **Mechanism (chosen over a custom `RoundTripper`, which would fight ReverseProxy because the URL
+  is already rewritten):** a per-attempt error recorder. Each attempt runs with a fresh error slot
+  in its request context (`r.WithContext`), and `ErrorHandler` stores the error there instead of
+  writing a response. The handler loop then decides whether to retry or map the error (§5).
+  Reusing one slot would let attempt 1's error survive a successful attempt 2 and produce a second
+  response.
+- **`done`:** each attempt runs in its own closure with `defer done()`. A plain `defer` in the loop
+  would hold every attempt's `done` until the handler returned.
+- **1xx responses:** only a status of 200 or more may count as "response started". A 1xx forwarded
+  before a failed attempt must not stop the handler from writing the final 502 or 504.
+- **Status when no untried backend remains:** 503 on the first attempt, otherwise 502 with the
+  last error.
+- **Tests:** a GET retries and succeeds on the next backend; POST, and requests with a body, get 502
+  without retry; PUT and DELETE without a body are retried; a stale error from attempt 1 never
+  produces a second response after attempt 2 succeeds.
+- If upgrades are supported by the time retry is built, the retry loop must also use the
+  response-writer wrapper described below, so it never retries or writes after a hijack.
+
+### Connection upgrades (designed, deferred from v1)
+
+Enabling WebSocket and h2c means no longer deleting the `Upgrade` header (§5), so ReverseProxy
+hijacks the client connection and pipes bytes both ways. Two things change:
+
+- **A response-writer wrapper.** ReverseProxy still calls `ErrorHandler` after it has hijacked the
+  connection (for example when writing the 101 response fails), so `ErrorHandler` must know
+  whether a hijack happened and write nothing in that case. The wrapper:
+  - implements `Hijack` itself and records the hijack there. ReverseProxy hijacks and flushes
+    through `http.NewResponseController`, which uses the wrapper's own method if it has one and
+    otherwise follows `Unwrap()` to the real writer, so a wrapper with only `Unwrap` would let the
+    hijack bypass the record;
+  - implements `Unwrap()`, so flushing (streaming, SSE) and other optional interfaces reach the real
+    writer. A wrapper with neither method would break upgrades and buffer streams;
+  - marks the response started only for a status of 200 or more (see the 1xx rule above).
+- **Shutdown.** `http.Server.Shutdown` doesn't track hijacked connections, so upgraded connections
+  are not drained and close when the process exits. To close them deliberately, track them and
+  close them from a `RegisterOnShutdown` hook.
+- **Tests:** a WebSocket upgrade through the wrapper is recorded as hijacked, and a failure after it
+  writes nothing; an SSE backend's events reach the client as they are flushed, not buffered.
+
 ## 11. Decision log
 
 | Decision | Choice | Why |
 |---|---|---|
 | Config format | JSON | Standard library only; strict decoding catches typos. |
-| Retry policy | Retry on another backend only after a dial failure, for bodyless requests with an RFC 9110 idempotent method (GET, HEAD, OPTIONS, TRACE, PUT, DELETE) | Never risks duplicate side effects; the method check keeps retry harmless even if an error is misclassified. |
+| Retry policy | No retry in v1; every request goes to exactly one backend | Keeps v1 small. The reviewed design is kept in §10 for a later version. |
+| Connection upgrades | Not supported in v1: the `Upgrade` header is dropped, so backends see a plain request | Allowed by HTTP and harmless for clients that don't need the upgrade; ReverseProxy never hijacks, so no response-writer wrapper is needed and shutdown drains everything. The design is kept in §10. |
 | Backend idle timeout | `timeouts.backend_idle`, default 4s, configurable | Must be below the shortest backend keep-alive so we always close idle connections first; 4s is below the common 5s defaults. |
 | Health model | `rise`/`fall` thresholds; a startup probe round sets the initial state | Damps flapping; never routes to a backend that hasn't passed a probe; restarts don't cause a 503 window. |
 | All backends unhealthy | 503, no fail-open | Don't route to backends we believe are down; a misconfigured health check is loud on the first deploy. |
@@ -488,11 +528,11 @@ Everything runs under `go test -race`. Nothing uses `time.Sleep` to wait for sta
 | Host header to backends | The backend's own host | Matches `SetURL` and nginx's default; the original host is in `X-Forwarded-Host`. |
 | Health filtering | In `Pool`, not in strategies | One place for health; strategies stay simple and reusable for TCP. |
 | `Balancer.Pick` | Returns `(backend, done)` | Least-connections can choose and count atomically; the accounting is reusable for TCP. |
-| Retry mechanism | Per-attempt error recorder around stock `ReverseProxy`, plus a response-writer wrapper that implements `Hijack` and `Unwrap` and ignores 1xx | Keeps ReverseProxy unmodified; never writes after a response started or a hijack. |
+| Error handling | `ErrorHandler` writes the status directly (§5) | Without retries or upgrades it only runs before anything was written, so no error recorder or wrapper is needed. |
 | Header rewriting | `ReverseProxy.Rewrite` | Strips hop-by-hop and spoofable forwarded headers before our code runs. |
-| Transport | Built from scratch with every field set (§5) | Go's defaults reuse connections badly and honor `HTTP_PROXY`, which breaks dial-error retry. |
+| Transport | Built from scratch with every field set (§5) | Go's defaults reuse connections badly and honor `HTTP_PROXY`, which hides dial errors. |
 | Dial failure status | 502, including dial timeout | Unreachable is a bad gateway; 504 is kept for a backend that accepted but didn't answer. |
-| Dial timeout default | 500ms | Backends are on the same network; keeps the cost of a silent backend to 1.5s per request before ejection. Revisit if it causes false failures. |
+| Dial timeout default | 500ms | Backends are on the same network. Without retries, a silent backend costs each request routed to it 500ms and a 502 until it is ejected (≤ 15s by default). Revisit if it causes false failures. |
 | Probe abstraction | Unexported `probe` func field on `Checker`; backends stay URLs | Enough for testing the state machine; an exported `Prober` and a non-URL address wait for TCP. |
 | Resource limits | Known gaps, documented in §7, not bounded in v1 | Doing it without cutting off streaming needs idle-progress deadlines; deferred. |
 | Shutdown ordering | Owned by `cmd/lb run`: drain HTTP, then stop health checks | `server` stays independent of `health`; reusable for a TCP front end. |
