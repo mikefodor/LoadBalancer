@@ -1,6 +1,10 @@
 #!/bin/sh
 # commit-msg hook: enforce Conventional Commits (https://www.conventionalcommits.org).
 # Enable once per clone with: git config core.hooksPath .githooks
+#
+# COMMIT_MSG_STRICT=1 also rejects the merge, autosquash and revert subjects
+# that are let through locally. CI sets it for PR commits and PR titles, since
+# those subjects are what lands on main.
 
 msg_file="$1"
 
@@ -8,18 +12,17 @@ msg_file="$1"
 subject=$(grep -v '^#' "$msg_file" | head -n 1)
 
 # Let merge commits, autosquash commits and git's default revert subject through.
-case "$subject" in
-	"Merge "* | "fixup! "* | "squash! "* | "amend! "* | 'Revert "'*) exit 0 ;;
-esac
+if [ "${COMMIT_MSG_STRICT:-0}" != 1 ]; then
+	case "$subject" in
+		"Merge "* | "fixup! "* | "squash! "* | "amend! "* | 'Revert "'*) exit 0 ;;
+	esac
+fi
 
 types='feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert'
 pattern="^($types)(\([^()]+\))?!?: [^ ].*"
 
-if printf '%s\n' "$subject" | grep -Eq "$pattern"; then
-	exit 0
-fi
-
-cat >&2 <<EOF
+if ! printf '%s\n' "$subject" | grep -Eq "$pattern"; then
+	cat >&2 <<EOF
 commit-msg: subject line is not a Conventional Commit:
 
     $subject
@@ -28,4 +31,16 @@ Expected:  type(optional-scope)!: description
 Types:     feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert
 Example:   feat(proxy): add round-robin backend selection
 EOF
-exit 1
+	exit 1
+fi
+
+# The subject must be under 72 characters.
+max_len=71
+if [ "${#subject}" -gt "$max_len" ]; then
+	cat >&2 <<EOF
+commit-msg: subject line is ${#subject} characters; the limit is $max_len:
+
+    $subject
+EOF
+	exit 1
+fi
