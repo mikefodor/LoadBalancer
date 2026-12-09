@@ -50,6 +50,8 @@ func TestRunDrainsInFlight(t *testing.T) {
 	addr := ln.Addr().String()
 	started := make(chan struct{})
 	release := make(chan struct{})
+	var once sync.Once
+	t.Cleanup(func() { once.Do(func() { close(release) }) })
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		close(started)
 		<-release
@@ -71,7 +73,11 @@ func TestRunDrainsInFlight(t *testing.T) {
 		resp.Body.Close()
 		status <- resp.StatusCode
 	}()
-	<-started
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler never started")
+	}
 
 	cancel()
 	testutil.WaitFor(t, func() bool {
@@ -83,12 +89,22 @@ func TestRunDrainsInFlight(t *testing.T) {
 		return false
 	}, 5*time.Second)
 
-	close(release)
-	if got := <-status; got != http.StatusOK {
-		t.Fatalf("in-flight status = %d, want 200", got)
+	once.Do(func() { close(release) })
+	select {
+	case got := <-status:
+		if got != http.StatusOK {
+			t.Fatalf("in-flight status = %d, want 200", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight request did not finish")
 	}
-	if err := <-runErr; err != nil {
-		t.Fatalf("Run = %v, want nil", err)
+	select {
+	case err := <-runErr:
+		if err != nil {
+			t.Fatalf("Run = %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return")
 	}
 }
 

@@ -66,6 +66,8 @@ func Run(ctx context.Context, ln net.Listener, h http.Handler, opts Options) err
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
+		// Serve already closed the listener; close tracked connections too.
+		_ = srv.Close()
 		return err
 	case <-ctx.Done():
 	}
@@ -83,7 +85,11 @@ func Run(ctx context.Context, ln net.Listener, h http.Handler, opts Options) err
 		<-serveErr
 		return fmt.Errorf("shutdown: %w", err)
 	}
-	<-serveErr
+	// Shutdown makes Serve return ErrServerClosed; anything else is a real
+	// serve failure that raced with the cancel and must not be dropped.
+	if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
 	log.Info("drained", "elapsed", time.Since(start))
 	return nil
 }
