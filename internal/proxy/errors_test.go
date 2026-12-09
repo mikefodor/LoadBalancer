@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -42,6 +43,8 @@ func TestErrorHandlerMapping(t *testing.T) {
 		{"net timeout", context.Background(), timeoutErr{}, 504, true},
 		{"deadline exceeded", context.Background(), context.DeadlineExceeded, 504, true},
 		{"other", context.Background(), errors.New("boom"), 502, true},
+		{"read timeout is not a dial error", context.Background(), &net.OpError{Op: "read", Err: timeoutErr{}}, 504, true},
+		{"wrapped dial error", context.Background(), fmt.Errorf("x: %w", &net.OpError{Op: "dial", Err: timeoutErr{}}), 502, true},
 		{"client gone", canceled, errors.New("context canceled"), 0, false},
 	}
 	for _, tc := range tests {
@@ -52,8 +55,8 @@ func TestErrorHandlerMapping(t *testing.T) {
 			rec := httptest.NewRecorder()
 			h.errorHandler(b, rec, req, tc.err)
 			if !tc.written {
-				if rec.Body.Len() != 0 || len(rec.Header()) != 0 {
-					t.Fatalf("wrote something: header=%v body=%q", rec.Header(), rec.Body.String())
+				if rec.Code != http.StatusOK || rec.Body.Len() != 0 || len(rec.Header()) != 0 {
+					t.Fatalf("wrote something: code=%d header=%v body=%q", rec.Code, rec.Header(), rec.Body.String())
 				}
 				return
 			}
@@ -218,8 +221,8 @@ func TestCanceledClientGetsNothingWritten(t *testing.T) {
 	case <-time.After(wait):
 		t.Fatal("ServeHTTP did not return after cancel")
 	}
-	if rec.Body.Len() != 0 || len(rec.Header()) != 0 {
-		t.Fatalf("wrote something: header=%v body=%q", rec.Header(), rec.Body.String())
+	if rec.Code != http.StatusOK || rec.Body.Len() != 0 || len(rec.Header()) != 0 {
+		t.Fatalf("wrote something: code=%d header=%v body=%q", rec.Code, rec.Header(), rec.Body.String())
 	}
 }
 
@@ -235,13 +238,32 @@ func (hr *hijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 }
 
 func TestUpgradeHeaderDroppedAndNotHijacked(t *testing.T) {
+	// The backend answers 101 to everything. Without the Upgrade deletion,
+	// ReverseProxy would see a matching upgrade and hijack the connection.
 	seen := make(chan http.Header, 1)
-	be := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		seen <- r.Header.Clone()
-		io.WriteString(w, "ok")
-	}))
-	t.Cleanup(be.Close)
-	h := New(backend.NewPool(healthyBackend(t, be.URL)), &balancer.RoundRobin{}, Options{Logger: discardLogger()})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				req, err := http.ReadRequest(bufio.NewReader(c))
+				if err != nil {
+					return
+				}
+				seen <- req.Header.Clone()
+				io.WriteString(c, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+			}()
+		}
+	}()
+	h := New(backend.NewPool(healthyBackend(t, "http://"+ln.Addr().String())), &balancer.RoundRobin{}, Options{Logger: discardLogger()})
 
 	hr := make(chan *hijackRecorder, 1)
 	callerHdr := make(chan http.Header, 1)
@@ -260,8 +282,8 @@ func TestUpgradeHeaderDroppedAndNotHijacked(t *testing.T) {
 	}
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != 200 {
-		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	if resp.StatusCode != 502 {
+		t.Fatalf("status = %d, want 502", resp.StatusCode)
 	}
 	select {
 	case got := <-seen:
@@ -271,10 +293,20 @@ func TestUpgradeHeaderDroppedAndNotHijacked(t *testing.T) {
 	case <-time.After(wait):
 		t.Fatal("backend never saw the request")
 	}
-	if (<-hr).hijacked.Load() {
-		t.Fatal("connection was hijacked")
+	select {
+	case rec := <-hr:
+		if rec.hijacked.Load() {
+			t.Fatal("connection was hijacked")
+		}
+	case <-time.After(wait):
+		t.Fatal("handler did not return")
 	}
-	if v := (<-callerHdr).Get("Upgrade"); v != "websocket" {
-		t.Fatalf("caller's request header was modified: Upgrade = %q", v)
+	select {
+	case hdr := <-callerHdr:
+		if v := hdr.Get("Upgrade"); v != "websocket" {
+			t.Fatalf("caller's request header was modified: Upgrade = %q", v)
+		}
+	case <-time.After(wait):
+		t.Fatal("handler did not return")
 	}
 }
