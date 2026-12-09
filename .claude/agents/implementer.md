@@ -19,7 +19,8 @@ cite. Change nothing. Return a short plan: files to add or change, approach, tes
 anything ambiguous or missing.
 
 ## build
-1. `git switch main && git pull --ff-only`, then create the branch named per `CLAUDE.md`.
+1. `git fetch origin && git switch --no-track -c <branch> origin/main`, with the branch named
+   per `CLAUDE.md`. Don't switch to `main`: in a worktree it is checked out elsewhere.
 2. Implement, with tests next to the code. Update `ARCHITECTURE.md` if the design changes.
 3. Run every How to verify command, plus the `CLAUDE.md` definition-of-done checks.
 4. Check each acceptance criterion and record the evidence (command output, test name, file:line).
