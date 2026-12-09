@@ -117,7 +117,6 @@ func TestLoadDefaults(t *testing.T) {
 	}{
 		{"only required fields", doc(okBackend, okHealth, "")},
 		{"empty timeouts object", doc(okBackend, okHealth, `,"timeouts":{}`)},
-		{"null keeps the default", doc(okBackend, okHealth+`,"rise":null`, `,"timeouts":null`)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -162,6 +161,12 @@ func TestLoadValid(t *testing.T) {
 		{"backend URL without port", doc(`{"url":"http://backend"}`, okHealth, "")},
 		{"backend URL with upper-case scheme", doc(`{"url":"HTTP://backend:9000"}`, okHealth, "")},
 		{"backend IPv6 URL", doc(`{"url":"http://[::1]:9000"}`, okHealth, "")},
+		{"backend port 1", doc(`{"url":"http://h:1"}`, okHealth, "")},
+		{"backend port 65535", doc(`{"url":"http://h:65535"}`, okHealth, "")},
+		{"different IPv6 addresses", doc(`{"url":"http://[::1]:9000"},{"url":"http://[::2]:9000"}`, okHealth, "")},
+		{"listen on host and port", strings.Replace(doc(okBackend, okHealth, ""), `":8080"`, `"localhost:8080"`, 1)},
+		{"listen on IPv6", strings.Replace(doc(okBackend, okHealth, ""), `":8080"`, `"[::1]:8080"`, 1)},
+		{"listen on port 0", strings.Replace(doc(okBackend, okHealth, ""), `":8080"`, `"127.0.0.1:0"`, 1)},
 		{"same host, different ports", doc(`{"url":"http://h:9000"},{"url":"http://h:9001"}`, okHealth, "")},
 		{"same port, different hosts", doc(`{"url":"http://a:9000"},{"url":"http://b:9000"}`, okHealth, "")},
 		{"health path is just a slash", doc(okBackend, `"path":"/"`, "")},
@@ -194,6 +199,12 @@ func TestLoadInvalid(t *testing.T) {
 		{name: "missing health_check.path", json: doc(okBackend, `"interval":"5s"`, ""), wantFields: []string{"health_check.path"}},
 		{name: "health_check missing", json: `{"listen":":8080","backends":[` + okBackend + `]}`, wantFields: []string{"health_check.path"}},
 
+		{name: "listen without a colon", json: strings.Replace(doc(okBackend, okHealth, ""), `":8080"`, `"8080"`, 1), wantFields: []string{"listen"}, wantMsg: "host:port"},
+		{name: "listen nonsense", json: strings.Replace(doc(okBackend, okHealth, ""), `":8080"`, `"nonsense"`, 1), wantFields: []string{"listen"}, wantMsg: "host:port"},
+		{name: "listen port too large", json: strings.Replace(doc(okBackend, okHealth, ""), `":8080"`, `":65536"`, 1), wantFields: []string{"listen"}, wantMsg: "0 to 65535"},
+		{name: "listen named port", json: strings.Replace(doc(okBackend, okHealth, ""), `":8080"`, `":http"`, 1), wantFields: []string{"listen"}, wantMsg: "0 to 65535"},
+		{name: "listen port negative", json: strings.Replace(doc(okBackend, okHealth, ""), `":8080"`, `":-1"`, 1), wantFields: []string{"listen"}, wantMsg: "0 to 65535"},
+
 		// Health check path.
 		{name: "path without leading slash", json: doc(okBackend, `"path":"healthz"`, ""), wantFields: []string{"health_check.path"}, wantMsg: `must start with "/"`},
 		{name: "path with ?", json: doc(okBackend, `"path":"/healthz?full=1"`, ""), wantFields: []string{"health_check.path"}, wantMsg: `"?" or "#"`},
@@ -218,14 +229,36 @@ func TestLoadInvalid(t *testing.T) {
 		{name: "duplicate: default port 80", json: doc(`{"url":"http://h"},{"url":"http://h:80"}`, okHealth, ""), wantFields: []string{"backends[1].url"}, wantMsg: "http://h:80"},
 		{name: "duplicate of the first, not the second", json: doc(`{"url":"http://a"},{"url":"http://b"},{"url":"http://a/"}`, okHealth, ""), wantFields: []string{"backends[2].url"}, wantMsg: "backends[0].url"},
 
+		{name: "backend port 0", json: doc(`{"url":"http://h:0"}`, okHealth, ""), wantFields: []string{"backends[0].url"}, wantMsg: "1 to 65535"},
+		{name: "backend port 65536", json: doc(`{"url":"http://h:65536"}`, okHealth, ""), wantFields: []string{"backends[0].url"}, wantMsg: "1 to 65535"},
+		{name: "backend port 99999", json: doc(`{"url":"http://h:99999"}`, okHealth, ""), wantFields: []string{"backends[0].url"}, wantMsg: "1 to 65535"},
+		{name: "backend port overflowing int", json: doc(`{"url":"http://h:99999999999999999999"}`, okHealth, ""), wantFields: []string{"backends[0].url"}, wantMsg: "1 to 65535"},
+		{name: "backend URL with user info", json: doc(`{"url":"http://user:s3cret@h:9000"}`, okHealth, ""), wantFields: []string{"backends[0].url"}, wantMsg: "user name or password"},
+		{name: "duplicate: leading zero in port", json: doc(`{"url":"http://h:80"},{"url":"http://h:080"}`, okHealth, ""), wantFields: []string{"backends[1].url"}},
+		{name: "duplicate: IPv6 written two ways", json: doc(`{"url":"http://[::1]:9000"},{"url":"http://[0:0::1]:9000"}`, okHealth, ""), wantFields: []string{"backends[1].url"}, wantMsg: "http://[::1]:9000"},
+		{name: "duplicate: IPv6 hex case", json: doc(`{"url":"http://[fe80::a]:9000"},{"url":"http://[FE80::A]:9000"}`, okHealth, ""), wantFields: []string{"backends[1].url"}},
+		{name: "duplicate: IPv4-mapped IPv6", json: doc(`{"url":"http://10.0.0.1:9000"},{"url":"http://[::ffff:10.0.0.1]:9000"}`, okHealth, ""), wantFields: []string{"backends[1].url"}, wantMsg: "http://10.0.0.1:9000"},
+
 		// Decoding.
 		{name: "unknown top-level field", json: doc(okBackend, okHealth, `,"lisen":":9090"`), wantFields: []string{"lisen"}, wantMsg: "unknown field"},
 		{name: "unknown health_check field", json: doc(okBackend, okHealth+`,"intervall":"5s"`, ""), wantFields: []string{"health_check.intervall"}, wantMsg: "unknown field"},
 		{name: "unknown backend field", json: doc(okBackend+`,{"url":"http://b","weight":2}`, okHealth, ""), wantFields: []string{"backends[1].weight"}, wantMsg: "unknown field"},
+		{name: "key with different case", json: strings.Replace(doc(okBackend, okHealth, ""), `"listen"`, `"LISTEN"`, 1), wantFields: []string{"LISTEN"}, wantMsg: `did you mean "listen"`},
+		{name: "nested key with different case", json: doc(`{"URL":"http://a"}`, okHealth, ""), wantFields: []string{"backends[0].URL"}, wantMsg: `did you mean "url"`},
+		{name: "duplicate top-level key", json: doc(okBackend, okHealth, `,"listen":":9090"`), wantFields: []string{"listen"}, wantMsg: "duplicate key"},
+		{name: "duplicate object key", json: doc(okBackend, okHealth, `,"health_check":{"path":"/other"}`), wantFields: []string{"health_check"}, wantMsg: "duplicate key"},
+		{name: "duplicate nested key", json: doc(okBackend, okHealth+`,"rise":2,"rise":5`, ""), wantFields: []string{"health_check.rise"}, wantMsg: "duplicate key"},
+		{name: "int as null", json: doc(okBackend, okHealth+`,"rise":null`, ""), wantFields: []string{"health_check.rise"}, wantMsg: "must not be null"},
+		{name: "object as null", json: doc(okBackend, okHealth, `,"timeouts":null`), wantFields: []string{"timeouts"}, wantMsg: "must not be null"},
+		{name: "string as null", json: strings.Replace(doc(okBackend, okHealth, ""), `":8080"`, `null`, 1), wantFields: []string{"listen"}, wantMsg: "must not be null"},
+		{name: "backend as null", json: doc(okBackend+`,null`, okHealth, ""), wantFields: []string{"backends[1]"}, wantMsg: "must not be null"},
+		{name: "int as a fraction", json: doc(okBackend, okHealth+`,"rise":2.5`, ""), wantFields: []string{"health_check.rise"}, wantMsg: "must be a whole number, got 2.5"},
+		{name: "int overflowing", json: doc(okBackend, okHealth+`,"fall":1e30`, ""), wantFields: []string{"health_check.fall"}, wantMsg: "must be a whole number, got 1e30"},
+		{name: "string as a number", json: strings.Replace(doc(okBackend, okHealth, ""), `":8080"`, `8080`, 1), wantFields: []string{"listen"}, wantMsg: "must be a string, got 8080"},
 		{name: "bad duration", json: doc(okBackend, okHealth+`,"interval":"5 parsecs"`, ""), wantFields: []string{"health_check.interval"}, wantMsg: `invalid duration "5 parsecs"`},
 		{name: "duration as a number", json: doc(okBackend, okHealth, `,"timeouts":{"dial":5}`), wantFields: []string{"timeouts.dial"}, wantMsg: "duration string"},
-		{name: "duration as null", json: doc(okBackend, okHealth, `,"shutdown_timeout":null`), wantFields: []string{"shutdown_timeout"}},
-		{name: "rise as a string", json: doc(okBackend, okHealth+`,"rise":"2"`, ""), wantFields: []string{"health_check.rise"}, wantMsg: "must be a number"},
+		{name: "duration as null", json: doc(okBackend, okHealth, `,"shutdown_timeout":null`), wantFields: []string{"shutdown_timeout"}, wantMsg: "must not be null"},
+		{name: "rise as a string", json: doc(okBackend, okHealth+`,"rise":"2"`, ""), wantFields: []string{"health_check.rise"}, wantMsg: "must be a whole number, got a string"},
 		{name: "backends not an array", json: `{"listen":":8080","backends":{"url":"http://a"}}`, wantFields: []string{"backends"}, wantMsg: "must be an array"},
 
 		// Other rules.
@@ -304,7 +337,8 @@ func TestLoadFileErrors(t *testing.T) {
 		{"syntax error", "{\n  \"listen\": \":8080\",\n  \"backends\": [,]\n}", "line 3, column"},
 		{"truncated", `{"listen":":8080"`, "unexpected end of file"},
 		{"trailing data", doc(okBackend, okHealth, "") + `{}`, "unexpected data after the config object"},
-		{"not an object", `[]`, "must be an object"},
+		{"not an object", `[]`, "the config must be an object, got an array"},
+		{"null config", `null`, "the config must not be null"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -350,6 +384,31 @@ func TestDurationUnmarshalJSON(t *testing.T) {
 			}
 			if !tt.wantErr && d.Duration != tt.want {
 				t.Errorf("UnmarshalJSON(%s) = %v, want %v", tt.in, d.Duration, tt.want)
+			}
+		})
+	}
+}
+
+// A backend URL with a password must be rejected without repeating the
+// password, including when url.Parse itself fails.
+func TestBackendPasswordNotEchoed(t *testing.T) {
+	for _, u := range []string{
+		"http://user:s3cret@h:9000",
+		"http://user:s3cret@h:9000/path?q#f",
+		"http://user:s3cret@h:bad",
+		"http://user:s3cret@[::1",
+	} {
+		t.Run(u, func(t *testing.T) {
+			t.Parallel()
+			_, err := load(t, doc(`{"url":"`+u+`"}`, okHealth, ""))
+			// The file path is left out: t.TempDir names it after the subtest,
+			// which contains the URL.
+			var fe *FieldError
+			if !errors.As(err, &fe) {
+				t.Fatalf("Load error = %v, want a *FieldError", err)
+			}
+			if strings.Contains(fe.Error(), "s3cret") {
+				t.Errorf("error repeats the password: %v", fe)
 			}
 		})
 	}

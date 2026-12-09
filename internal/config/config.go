@@ -8,10 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -126,56 +127,21 @@ func defaults() *Config {
 }
 
 func parse(data []byte) (*Config, error) {
+	// encoding/json alone lets case-variant and duplicate keys and null through,
+	// and reports some errors without a path, so a strict pass runs first.
+	if err := checkStrict(data); err != nil {
+		return nil, err
+	}
 	cfg := defaults()
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(cfg); err != nil {
-		return nil, decodeError(data, err)
-	}
-	// Decode stops after the first JSON value; anything after it is a mistake
-	// (such as two objects pasted together) that would otherwise go unnoticed.
-	if _, err := dec.Token(); err != io.EOF {
-		return nil, errors.New("unexpected data after the config object")
+		return nil, err // checkStrict should have caught it; report it as is
 	}
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
 	return cfg, nil
-}
-
-// decodeError turns a Decode error into one that says where the problem is.
-// encoding/json reports an unknown key without its parent path and an
-// UnmarshalJSON error without any field, so for those it re-reads the input
-// to find the path (see locate).
-func decodeError(data []byte, err error) error {
-	var syntax *json.SyntaxError
-	switch {
-	case errors.Is(err, io.EOF):
-		return errors.New("file is empty")
-	case errors.Is(err, io.ErrUnexpectedEOF):
-		return errors.New("unexpected end of file: the JSON is incomplete")
-	case errors.As(err, &syntax):
-		line, col := position(data, syntax.Offset)
-		return fmt.Errorf("line %d, column %d: %w", line, col, err)
-	}
-	if path, lerr := locate(data); lerr != nil {
-		if path == "" {
-			return lerr
-		}
-		return &FieldError{Field: path, Err: lerr}
-	}
-	return err
-}
-
-// position converts a byte offset into a 1-based line and column.
-func position(data []byte, offset int64) (line, col int) {
-	if offset > int64(len(data)) {
-		offset = int64(len(data))
-	}
-	before := data[:offset]
-	line = bytes.Count(before, []byte("\n")) + 1
-	col = int(offset) - (bytes.LastIndexByte(before, '\n') + 1)
-	return line, col
 }
 
 func (c *Config) validate() error {
@@ -186,6 +152,8 @@ func (c *Config) validate() error {
 
 	if c.Listen == "" {
 		add("listen", "is required")
+	} else if err := checkListen(c.Listen); err != nil {
+		add("listen", "%v", err)
 	}
 
 	if len(c.Backends) == 0 {
@@ -248,19 +216,32 @@ func (c *Config) validate() error {
 	return errors.Join(errs...)
 }
 
-// endpointKey validates a backend URL (§4: scheme http, a host, no path other
-// than empty or "/", no query, no fragment) and returns a normalized
-// "http://host:port" key. Two backends with the same key are the same
-// endpoint: the host is compared case-insensitively, and a missing port means
-// 80. Any future way of adding backends (an API, config reload) must check
-// duplicates with this same key.
+// endpointKey validates a backend URL (§4: scheme http, a host, a port in
+// 1-65535 if given, no user info, no path other than empty or "/", no query,
+// no fragment) and returns a normalized "http://host:port" key. Two backends
+// with the same key are the same endpoint: the port is compared as a number
+// with 80 when missing, an IP address in its canonical form (an IPv4-mapped
+// IPv6 address as plain IPv4), and a host name case-insensitively. Any future
+// way of adding backends (an API, config reload) must check duplicates with
+// this same key.
 func endpointKey(raw string) (string, error) {
 	if raw == "" {
 		return "", errors.New("is required")
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
+		// Report only the cause: url.Error repeats the URL, which could hold
+		// a password.
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
 		return "", fmt.Errorf("invalid URL: %w", err)
+	}
+	// Checked first, so no later error repeats a password. The proxy would
+	// not send these credentials, so accepting them would silently drop them.
+	if u.User != nil {
+		return "", errors.New("must not contain a user name or password")
 	}
 	if u.Scheme != "http" {
 		return "", fmt.Errorf("scheme must be \"http\", got %q", raw)
@@ -278,9 +259,31 @@ func endpointKey(raw string) (string, error) {
 	if u.Fragment != "" || strings.Contains(raw, "#") {
 		return "", fmt.Errorf("must not have a fragment, got %q", raw)
 	}
-	port := u.Port()
-	if port == "" {
-		port = "80"
+	port := 80
+	if p := u.Port(); p != "" {
+		port, err = strconv.Atoi(p) // url.Parse has checked it is all digits
+		if err != nil || port < 1 || port > 65535 {
+			return "", fmt.Errorf("port must be from 1 to 65535, got %s in %q", p, raw)
+		}
 	}
-	return "http://" + net.JoinHostPort(strings.ToLower(u.Hostname()), port), nil
+	host := strings.ToLower(u.Hostname())
+	if addr, err := netip.ParseAddr(host); err == nil {
+		host = addr.Unmap().String()
+	}
+	return "http://" + net.JoinHostPort(host, strconv.Itoa(port)), nil
+}
+
+// checkListen validates the listen address: host:port or :port, with a
+// numeric port from 0 to 65535. Port 0 is allowed: it asks the OS for a free
+// port, which tests rely on. The host is left to net.Listen to resolve.
+func checkListen(addr string) error {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("must be host:port or :port, got %q", addr)
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 0 || n > 65535 {
+		return fmt.Errorf("port must be a number from 0 to 65535, got %q", port)
+	}
+	return nil
 }
