@@ -4,6 +4,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -24,7 +25,7 @@ type Options struct {
 	// synthetic dial errors.
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 
-	// Logger defaults to slog.Default(). Error logging proper belongs to #8.
+	// Logger defaults to slog.Default().
 	Logger *slog.Logger
 }
 
@@ -79,7 +80,7 @@ func New(pool *backend.Pool, bal balancer.Balancer, opts Options) *Handler {
 		h.proxies[b] = &httputil.ReverseProxy{
 			// Rewrite, not Director: it strips hop-by-hop headers before our
 			// code runs, so a client can't use Connection: to delete headers
-			// we set. ErrorHandler and ErrorLog stay at their defaults (#8).
+			// we set. ErrorLog stays at its default.
 			Rewrite: func(pr *httputil.ProxyRequest) {
 				pr.SetURL(b.URL) // also sets the outbound Host to the backend's
 				// Rewrite strips incoming X-Forwarded-* first; copy the client's
@@ -88,6 +89,9 @@ func New(pool *backend.Pool, bal balancer.Balancer, opts Options) *Handler {
 				pr.SetXForwarded()
 			},
 			Transport: tr,
+			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+				h.errorHandler(b, w, r, err)
+			},
 		}
 	}
 	return h
@@ -105,5 +109,32 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// ReverseProxy panics with http.ErrAbortHandler; the panic still
 	// propagates to http.Server.
 	defer done()
-	h.proxies[b].ServeHTTP(w, r)
+	// v1 ignores connection upgrades (§5): forward a copy without Upgrade so
+	// ReverseProxy never hijacks. The headers are cloned so the caller's
+	// request is left untouched.
+	r2 := *r
+	r2.Header = r.Header.Clone()
+	r2.Header.Del("Upgrade")
+	h.proxies[b].ServeHTTP(w, &r2)
+}
+
+// errorHandler maps a failed backend round trip to a status (§5 Error
+// mapping). It writes straight to w with no wrapper, so a 1xx already
+// forwarded does not stop the 502/504.
+func (h *Handler) errorHandler(b *backend.Backend, w http.ResponseWriter, r *http.Request, err error) {
+	if r.Context().Err() != nil {
+		h.logger.Debug("client gone", "backend", b.URL.String(), "err", err)
+		return
+	}
+	code := http.StatusBadGateway
+	var opErr *net.OpError
+	var netErr net.Error
+	switch {
+	case errors.As(err, &opErr) && opErr.Op == "dial":
+		// Checked before the timeout case: a dial timeout is 502, not 504.
+	case errors.As(err, &netErr) && netErr.Timeout(), errors.Is(err, context.DeadlineExceeded):
+		code = http.StatusGatewayTimeout
+	}
+	h.logger.Warn("backend error", "backend", b.URL.String(), "status", code, "err", err)
+	http.Error(w, http.StatusText(code), code)
 }
