@@ -120,7 +120,12 @@ Revisit if profiling says otherwise.
 ## 4. Configuration
 
 JSON, decoded with `encoding/json` and `DisallowUnknownFields`, so a misspelled key fails at startup
-instead of being silently ignored.
+instead of being silently ignored. `encoding/json` alone still lets some mistakes through, so a
+strict pass over the JSON runs first and also rejects:
+
+- a key that matches a field only when case is ignored (`"LISTEN"`); `encoding/json` would accept it;
+- the same key twice in one object; `encoding/json` would keep the last one;
+- `null` for any field. Leave a key out to get its default.
 
 ```json
 {
@@ -151,18 +156,35 @@ instead of being silently ignored.
   `UnmarshalJSON` that calls `time.ParseDuration`.
 - Each backend is an object rather than a bare string, so `weight` can be added later without a
   format change.
-- **Required:** `listen`, at least one backend, and `health_check.path`. The path has no default:
+- **Required:** `listen`, at least one backend, and `health_check.path`. `listen` must be `host:port`
+  or `:port` with a numeric port from 0 to 65535 (0 lets the OS pick a free port, which tests use).
+  The path has no default:
   guessing `/` is how a backend that answers `/` with a redirect or a 401 never becomes healthy.
   It must start with `/` and may not contain `?` or `#`: `JoinPath` would escape them (`?` becomes
   `%3F`), so `/healthz?full=1` would silently probe the wrong URL.
 - `timeouts.backend_idle` must stay below the shortest keep-alive timeout of any backend (§5
   Transport).
-- **Backend URLs** must have scheme `http` and a host, with no path (other than empty or `/`), no
-  query and no fragment, and no duplicates. Rejecting paths keeps request and probe URL building
-  unambiguous.
+- **Backend URLs** must have scheme `http` and a host, a port from 1 to 65535 if one is given, no
+  user name or password, no path (other than empty or `/`), no query and no fragment, and no
+  duplicates. Rejecting paths keeps request and probe URL building unambiguous. Credentials are
+  rejected because the proxy would not send them. The error never repeats a URL that contains them.
+- **Duplicates** are compared on a normalized `http://host:port`: an empty path equals `/`, a
+  missing port means 80, the port is compared as a number (`080` is `80`), an IP address is
+  compared in its canonical form (`[0:0::1]` is `[::1]`, and `[::ffff:10.0.0.1]` is `10.0.0.1`),
+  and a host name is case-insensitive. So `http://h` and `http://H:80/` are one endpoint, and listing both is an error rather than giving it a double share of traffic. Names
+  that resolve to the same address are not detected (that would need DNS at startup). Any future
+  way of adding backends (an admin API, config reload) must reject duplicates with the same key.
 - **Other rules:** durations > 0, `rise` ≥ 1, `fall` ≥ 1, `health_check.timeout` <
   `health_check.interval`.
-- Every other field has a default: the values shown above.
+- Every other field has a default: the values shown above. A default fills in only a key that is
+  absent; a key that is present is taken as written and validated, so `"rise": 0` or
+  `"timeout": "0s"` is an error, never silently replaced by the default. The rules above run after
+  defaults are applied, so `"interval": "500ms"` alone fails against the default 1s `timeout`.
+- **Errors name the field** with its JSON path (`backends[1].url`, `health_check.path`), and every
+  validation problem is reported at once. `encoding/json` reports an unknown key without its
+  parent path and an `UnmarshalJSON` error without any field, so the strict pass, which walks the
+  JSON along the shape of `Config`, reports the path for those too. Syntax errors give a line and
+  column.
 
 ## 5. Request flow
 
@@ -518,6 +540,8 @@ hijacks the client connection and pipes bytes both ways. Two things change:
 | Decision | Choice | Why |
 |---|---|---|
 | Config format | JSON | Standard library only; strict decoding catches typos. |
+| Config defaults | Fill only absent keys; an explicit zero is validated and rejected | A written `0` usually means something (e.g. "no timeout"); replacing it with a default would hide the mistake. |
+| Duplicate backends | Rejected at load, compared on normalized `http://host:port` | `http://h` and `http://h:80` are one endpoint; listing both would double its traffic share. |
 | Retry policy | No retry in v1; every request goes to exactly one backend | Keeps v1 small. The reviewed design is kept in §10 for a later version. |
 | Connection upgrades | Not supported in v1: the `Upgrade` header is dropped, so backends see a plain request | Allowed by HTTP and harmless for clients that don't need the upgrade; ReverseProxy never hijacks, so no response-writer wrapper is needed and shutdown drains everything. The design is kept in §10. |
 | Backend idle timeout | `timeouts.backend_idle`, default 4s, configurable | Must be below the shortest backend keep-alive so we always close idle connections first; 4s is below the common 5s defaults. |
