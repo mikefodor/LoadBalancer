@@ -350,6 +350,13 @@ and must then pass `rise` consecutive probes.
   interval per backend.
 - The probe is a function field on `Checker` (`probe func(ctx, *Backend) error`), defaulting to the
   HTTP probe. Tests replace it to drive the rise/fall state machine (§9).
+- The per-probe timeout is applied by the `Checker` around every `probe` call, not inside the HTTP
+  probe, so fake probes in tests are bounded the same way. The probe client has no
+  `Client.Timeout`; the context carries the deadline. The body drain is bounded at 64 KiB.
+- Because a probe returns only an `error`, the recovery warn line reports the number of consecutive
+  passes that caused it; the line for going down carries the error (for a non-2xx answer,
+  `unexpected status N`). A probe cut short by `Run`'s ctx being canceled is neither counted nor
+  logged.
 
 ### Concurrency
 
