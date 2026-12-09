@@ -449,6 +449,9 @@ sequenceDiagram
   connection.
 - `http.Server` sets `ReadHeaderTimeout` (slow-header protection) and `IdleTimeout`. There is
   deliberately no overall `WriteTimeout`, because it would cut off long or streaming responses.
+- `server.Options` carries a `Logger` (nil means `slog.Default()`). `server.Run` logs "shutdown
+  started", then "drained" (info) or "shutdown timed out, forcing close" (warn), and bridges
+  `http.Server.ErrorLog` to the same logger. "Listening on" is logged by `cmd/lb`, not `server`.
 
 ## 9. Testing strategy
 
