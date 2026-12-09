@@ -169,8 +169,19 @@ func TestDoneRunsOnceWhenBackendDiesMidResponse(t *testing.T) {
 
 	cb := newCounting()
 	h := New(backend.NewPool(healthyBackend(t, "http://"+ln.Addr().String())), cb, Options{})
-	front := httptest.NewServer(h)
-	t.Cleanup(front.Close)
+	// Record what the handler panics with, then re-panic so http.Server
+	// still aborts the response.
+	panicked := make(chan any, 1)
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if v := recover(); v != nil {
+				panicked <- v
+				panic(v)
+			}
+		}()
+		h.ServeHTTP(w, r)
+	}))
+	defer front.Close() // safety net; closed explicitly below
 
 	resp, err := http.Get(front.URL)
 	if err == nil {
@@ -180,12 +191,17 @@ func TestDoneRunsOnceWhenBackendDiesMidResponse(t *testing.T) {
 	if err == nil {
 		t.Fatal("client read succeeded; want a truncated-response error")
 	}
-	cb.waitDone(t)
 	select {
-	case <-cb.doneCh:
-		t.Fatal("done ran more than once")
-	default:
+	case v := <-panicked:
+		if v != http.ErrAbortHandler {
+			t.Fatalf("handler panicked with %v; want http.ErrAbortHandler", v)
+		}
+	case <-time.After(wait):
+		t.Fatal("handler did not panic")
 	}
+	// Close blocks until handlers have returned, so a second done() would
+	// have happened by now.
+	front.Close()
 	if n := cb.dones.Load(); n != 1 {
 		t.Fatalf("done ran %d times; want 1", n)
 	}
@@ -217,7 +233,11 @@ func TestNoHealthyBackendsIs503(t *testing.T) {
 
 func TestTransportFields(t *testing.T) {
 	opts := Options{DialTimeout: time.Second, ResponseHeaderTimeout: 3 * time.Second, BackendIdleTimeout: 4 * time.Second}
-	tr := New(backend.NewPool(), &balancer.RoundRobin{}, opts).transport
+	h := New(backend.NewPool(), &balancer.RoundRobin{}, opts)
+	tr := h.transport
+	if h.dialer == nil || h.dialer.Timeout != opts.DialTimeout || h.dialer.KeepAlive != 30*time.Second {
+		t.Errorf("dialer = %+v; want Timeout %v and KeepAlive 30s", h.dialer, opts.DialTimeout)
+	}
 	checks := []struct {
 		name string
 		ok   bool

@@ -33,7 +33,10 @@ type Handler struct {
 	pool      *backend.Pool
 	bal       balancer.Balancer
 	transport *http.Transport
-	logger    *slog.Logger
+	// dialer is the default dialer; nil when Options.DialContext overrides it.
+	// Kept so tests can check its timeouts.
+	dialer *net.Dialer
+	logger *slog.Logger
 	// proxies is read-only after New, so request goroutines need no lock.
 	proxies map[*backend.Backend]*httputil.ReverseProxy
 }
@@ -45,8 +48,10 @@ func New(pool *backend.Pool, bal balancer.Balancer, opts Options) *Handler {
 		opts.Logger = slog.Default()
 	}
 	dial := opts.DialContext
+	var dialer *net.Dialer
 	if dial == nil {
-		dial = (&net.Dialer{Timeout: opts.DialTimeout, KeepAlive: 30 * time.Second}).DialContext
+		dialer = &net.Dialer{Timeout: opts.DialTimeout, KeepAlive: 30 * time.Second}
+		dial = dialer.DialContext
 	}
 	// Built from scratch rather than cloned from http.DefaultTransport so
 	// every setting is deliberate (§5 Transport).
@@ -66,6 +71,7 @@ func New(pool *backend.Pool, bal balancer.Balancer, opts Options) *Handler {
 		pool:      pool,
 		bal:       bal,
 		transport: tr,
+		dialer:    dialer,
 		logger:    opts.Logger,
 		proxies:   make(map[*backend.Backend]*httputil.ReverseProxy),
 	}
