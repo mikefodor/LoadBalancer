@@ -12,6 +12,15 @@ approve, or merge; Bash is for `git` and `gh` only (plus running the verify comm
 Setup: `gh pr view <pr> --json number,title,body,headRefOid,commits`, find `Closes #N` and read
 `gh issue view N --comments`. Read the diff with `gh pr diff <pr>` and the surrounding code.
 
+Never switch or check out branches in the checkout you were started in. To run the verify
+commands, use a temporary detached worktree at the PR head sha:
+
+1. `git fetch origin pull/<pr>/head`, then `mktemp -d`. Shell variables don't survive between
+   Bash calls, so use the printed path literally as `<tmp>` from here on.
+2. `git worktree add --detach <tmp> <headRefOid>`, then run the verify commands with `cd <tmp> && ...`.
+3. Always remove it afterwards, even if a command failed: `git worktree remove --force <tmp>`.
+   `--force` is safe here: the worktree is detached and holds nothing worth keeping.
+
 ## review
 Check correctness, concurrency under `-race`, error handling, tests (table-driven, `httptest`,
 no `time.Sleep` sync), each acceptance criterion, and conformance with `ARCHITECTURE.md`.
