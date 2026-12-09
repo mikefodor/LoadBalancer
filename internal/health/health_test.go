@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -458,6 +459,52 @@ func TestHTTPProbeJoinsPath(t *testing.T) {
 			}
 			if p := <-got; p != tt.want {
 				t.Fatalf("backend saw path %q, want %q", p, tt.want)
+			}
+		})
+	}
+}
+
+// countingBody is a finite response body that records how much was read and
+// whether it was closed.
+type countingBody struct {
+	remaining int
+	read      int
+	closed    bool
+}
+
+func (b *countingBody) Read(p []byte) (int, error) {
+	if b.remaining == 0 {
+		return 0, io.EOF
+	}
+	n := min(len(p), b.remaining)
+	b.remaining -= n
+	b.read += n
+	return n, nil
+}
+
+func (b *countingBody) Close() error { b.closed = true; return nil }
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestHTTPProbeDrainIsBounded swaps the transport for one that returns a 1 MiB
+// body, so the bytes read are counted exactly. A real socket would not do:
+// kernel buffers absorb an unknown amount of what the server writes.
+func TestHTTPProbeDrainIsBounded(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusInternalServerError} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			body := &countingBody{remaining: 1 << 20}
+			c := New(backend.NewPool(), testOptions(nil))
+			c.client.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: status, Body: body, Request: r, Header: http.Header{}}, nil
+			})
+			_ = c.probeOnce(context.Background(), mustBackend(t, "http://10.0.0.1:9000"))
+			if body.read != maxDrain {
+				t.Errorf("probe read %d body bytes; want exactly the %d-byte bound", body.read, maxDrain)
+			}
+			if !body.closed {
+				t.Error("probe did not close the response body")
 			}
 		})
 	}
