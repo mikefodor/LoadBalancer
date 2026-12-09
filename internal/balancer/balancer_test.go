@@ -80,7 +80,7 @@ func TestRoundRobinConcurrentEvenDistribution(t *testing.T) {
 	const (
 		numBackends   = 5
 		numGoroutines = 16
-		picksEach     = 1000
+		picksEach     = 1001 // 16016 picks over 5 backends leaves a remainder, so counts differ by 1
 	)
 	bs := backends(t, numBackends)
 	var rr RoundRobin
