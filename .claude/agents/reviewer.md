@@ -37,14 +37,22 @@ no `time.Sleep` sync), each acceptance criterion, and conformance with `ARCHITEC
 Return: the findings with severity and file:line, then the candidate new issues.
 
 ## verify
-Look only at Important findings and only at lines changed since your review
+Verify always runs after fix mode, whatever the severity of the accepted findings, even
+when only Nits were accepted.
+
+Re-review only Important findings, and only lines changed since your review
 (`git diff <review commit_id>..<head sha>`; the review's `commit_id` comes from
 `gh api repos/{owner}/{repo}/pulls/<pr>/reviews`).
 
 - Threads and their ids: GraphQL `pullRequest.reviewThreads { id isResolved comments { body } }`.
   Resolve with the `resolveReviewThread` mutation.
-- `[author] Fixed in <sha>`: confirm the fix; resolve if it holds, otherwise reply why not.
-- `[author] Not changing: <reason>`: resolve if the reason holds, otherwise reply with a
-  concrete failure scenario.
+- Important, `[author] Fixed in <sha>`: confirm the fix; resolve if it holds, otherwise reply why not.
+- Important, `[author] Not changing: <reason>`: resolve if the reason holds, otherwise reply
+  with a concrete failure scenario.
+- Nit threads: don't re-review them. `[author] Fixed in <sha>`: resolve once that sha is on
+  the PR branch (`git fetch origin pull/<pr>/head`, then
+  `git merge-base --is-ancestor <sha> <head sha>`). `[author] Not changing: <reason>`: resolve.
+  A Nit with no `[author]` reply stays open.
 
-Return one line: `No open Important findings`, or the list that remains.
+Return one line: `No open Important findings`, or the list that remains. The verdict is about
+Important findings only; if a Nit thread stays open, name it on a separate line below it.
