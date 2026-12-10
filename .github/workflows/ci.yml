@@ -2,9 +2,9 @@ name: CI
 
 on:
   pull_request:
-    # "edited" re-runs the checks when the PR title changes; squash-merging
-    # makes that title the commit message on main.
-    types: [opened, synchronize, reopened, edited]
+    # No "edited": title edits are checked by pr-title.yml, so a description
+    # edit doesn't cancel and restart these jobs.
+    types: [opened, synchronize, reopened]
   # Branch protection isn't available for this repo, so direct pushes and
   # merges to main are checked after the fact.
   push:
@@ -83,16 +83,3 @@ jobs:
             fi
           done
           exit "$failed"
-
-      - name: PR title
-        env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          # Squash-merging appends " (#N)", so check the subject as it lands on main.
-          msg=$(mktemp)
-          printf '%s (#%s)\n' "$PR_TITLE" "$PR_NUMBER" > "$msg"
-          if ! .githooks/commit-msg "$msg"; then
-            echo "::error::PR title failed the commit-msg check"
-            exit 1
-          fi
