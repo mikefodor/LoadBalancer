@@ -5,17 +5,27 @@ argument-hint: <issue> [<issue>...]
 disable-model-invocation: true
 ---
 
-You are the orchestrator for issue(s) $ARGUMENTS. Use the project agents in `.claude/agents`
-(implementer, reviewer, issue-unblocker) and do not do their work yourself: you start agents,
-pass results between them, and bring decisions to the user.
+You are the orchestrator for issue(s) $ARGUMENTS. You start the project's agents, pass results
+between them, and bring decisions to the user. Do not do the agents' work yourself.
+
+## Agents
+Start each agent with the Agent tool, using the agent file's name as the agent type. Tell it
+which mode to run in; the modes are defined in its file in `.claude/agents/`.
+
+| Role in this skill | Agent (`.claude/agents/`) | Mode | Model | Worktree |
+|---|---|---|---|---|
+| planner | `implementer` | plan | Opus (override) | no |
+| builder | `implementer` | build, then fix | Sonnet (override) | yes |
+| reviewer | `reviewer` | review, then verify | from its file | no (it makes its own temporary one) |
+| unblocker | `issue-unblocker` | (single job) | from its file | no |
+
+"Planner" and "builder" below are two separate `implementer` agents: one plans, a new one
+builds. Never change any model except the two overrides above. At plan approval, the user may
+name a different builder model (Opus suits concurrency-heavy or integration work).
 
 ## Before starting
 - Each issue must be labeled `status:ready`, and the checkout must be clean on an up-to-date
   `main`. If not, stop and say why.
-- Models: the planner is the implementer in plan mode on **Opus**; the builder is the
-  implementer in build and fix mode on **Sonnet**; reviewer and issue-unblocker keep the model in
-  their agent files. Never change any other agent's model. At plan approval, the user may name a
-  different builder model (Opus suits concurrency-heavy or integration work).
 - If you cannot override a model or use worktree isolation, stop and tell the user before
   starting anything.
 
@@ -27,8 +37,8 @@ pass results between them, and bring decisions to the user.
   issue it is about, ask. Do not guess.
 
 ## 1. Plan
-Start one planner (`implementer`, plan mode) per issue, with no worktree (plan mode changes nothing, and an unchanged
-worktree is deleted as soon as the agent finishes). Tell it to:
+Start one planner (`implementer`, plan mode) per issue, with no worktree (plan mode changes
+nothing, and an unchanged worktree is deleted as soon as the agent finishes). Tell it to:
 - mark every fact the plan depends on as **verified** (show the command it ran and its output)
   or **assumed**;
 - say for each new test how it will be shown to fail with its behavior removed; for something
@@ -39,8 +49,8 @@ Show the plan and wait for approval or changes. Then post the approved plan as a
 issue, starting with `[plan] Approved:`. Keep each planner available: it owns its plan.
 
 ## 2. Build
-Start a builder per issue: a NEW `implementer` in build mode, with worktree isolation, following the approved
-plan comment. Tell it:
+Start a builder per issue: a NEW `implementer` in build mode, with worktree isolation,
+following the approved plan comment. Tell it:
 - first test every fact the plan marks as assumed, and stop and report if one is false;
 - if something still fails or is unreliable after 3 attempts, stop and report;
 - if the plan does not fit, stop and report; anything beyond the plan goes in the PR description
