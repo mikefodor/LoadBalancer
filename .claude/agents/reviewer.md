@@ -24,6 +24,8 @@ commands, use a temporary detached worktree at the PR head sha:
 ## review
 Check correctness, concurrency under `-race`, error handling, tests (table-driven, `httptest`,
 no `time.Sleep` sync), each acceptance criterion, and conformance with `ARCHITECTURE.md`.
+For each test, also check that it can fail: would it fail if the behavior it guards were removed?
+A test that cannot fail is a finding.
 
 - Post each in-scope finding as an inline comment on the relevant line. Batch them in one
   review with event `COMMENT` (`gh api repos/{owner}/{repo}/pulls/<pr>/reviews --input <json>`,
@@ -49,10 +51,11 @@ Re-review only Important findings, and only lines changed since your review
 - Important, `[author] Fixed in <sha>`: confirm the fix; resolve if it holds, otherwise reply why not.
 - Important, `[author] Not changing: <reason>`: resolve if the reason holds, otherwise reply
   with a concrete failure scenario.
-- Nit threads: don't re-review them. `[author] Fixed in <sha>`: resolve once that sha is on
-  the PR branch (`git fetch origin pull/<pr>/head`, then
-  `git merge-base --is-ancestor <sha> <head sha>`). `[author] Not changing: <reason>`: resolve.
-  A Nit with no `[author]` reply stays open.
+- Nit, `[author] Fixed in <sha>`: check that the sha is on the PR branch
+  (`git fetch origin pull/<pr>/head`, then `git merge-base --is-ancestor <sha> <head sha>`), and
+  read its diff for the thread's file (`git show <sha> -- <path>`). Resolve if the diff addresses
+  the Nit, otherwise reply why not. This is not a re-review: don't raise new Nits from it.
+- Nit, `[author] Not changing: <reason>`: resolve. A Nit with no `[author]` reply stays open.
 
 Return one line: `No open Important findings`, or the list that remains. The verdict is about
 Important findings only; if a Nit thread stays open, name it on a separate line below it.
