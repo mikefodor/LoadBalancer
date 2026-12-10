@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+# Smoke-test environment for the load balancer: two demo backends and lb.
+# See docs/smoke-test.md.
+#
+#   scripts/smoke.sh up      start everything and keep it running until Ctrl-C
+#   scripts/smoke.sh check   start everything, run the checks, stop, exit 0 or 1
+#
+# Needs only go and curl. Ports: LB_PORT (8080), B1_PORT (9001), B2_PORT (9002).
+# Written for bash 3.2 (macOS /bin/bash): no associative arrays, no wait -n.
+set -euo pipefail
+
+LB_PORT=${LB_PORT:-8080}
+B1_PORT=${B1_PORT:-9001}
+B2_PORT=${B2_PORT:-9002}
+# Upper bound for every wait, in seconds. Failover needs fall (2) x interval
+# (1s) plus one probe timeout, so 15s leaves a wide margin.
+WAIT_SECS=${WAIT_SECS:-15}
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+TMP_ROOT=${TMPDIR:-/tmp}
+WORK=$(mktemp -d "${TMP_ROOT%/}/lb-smoke.XXXXXX")
+PID_A="" PID_B="" PID_LB="" PID_TAIL=""
+FAILED=0
+STATUS=0
+
+cleanup() {
+	local p
+	for p in $PID_TAIL $PID_LB $PID_A $PID_B; do
+		kill -TERM "$p" 2>/dev/null || true
+	done
+	for p in $PID_TAIL $PID_LB $PID_A $PID_B; do
+		wait "$p" 2>/dev/null || true
+	done
+	rm -rf "$WORK"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+log() { printf '%s\n' "$*"; }
+pass() { log "PASS: $*"; }
+fail() {
+	log "FAIL: $*"
+	FAILED=1
+}
+
+show_logs() {
+	local f
+	for f in "$WORK"/*.log; do
+		[ -e "$f" ] || continue
+		log "--- last lines of $(basename "$f")"
+		tail -n 20 "$f"
+	done
+}
+
+# die reports a failed step that later steps depend on, shows the logs, exits.
+die() {
+	fail "$*"
+	show_logs
+	exit 1
+}
+
+# wait_for SECS CMD...: run CMD every 100ms until it succeeds; return 1 after
+# SECS. Polls a condition, so it waits only as long as the state needs.
+wait_for() {
+	local secs=$1
+	shift
+	local deadline=$((SECONDS + secs))
+	until "$@"; do
+		if [ "$SECONDS" -ge "$deadline" ]; then
+			return 1
+		fi
+		sleep 0.1
+	done
+}
+
+alive() { kill -0 "$1" 2>/dev/null; }
+# logged NAME PATTERN: the process log NAME.log has a line matching PATTERN.
+logged() { grep -q -- "$2" "$WORK/$1.log"; }
+# logged_or_dead NAME PATTERN PID: also stop waiting if the process died.
+logged_or_dead() { logged "$1" "$2" || ! alive "$3"; }
+
+# stop_wait PID SIG: send SIG and wait for PID to exit, killing it after
+# WAIT_SECS. Sets STATUS to its exit status. Not for use in $(...): a subshell
+# cannot wait for this shell's children.
+stop_wait() {
+	local pid=$1 sig=$2 watchdog
+	STATUS=0
+	kill -"$sig" "$pid"
+	# Output to /dev/null so the orphaned sleep never holds a pipe open.
+	(
+		sleep "$WAIT_SECS"
+		kill -KILL "$pid" 2>/dev/null
+	) >/dev/null 2>&1 &
+	watchdog=$!
+	wait "$pid" || STATUS=$?
+	kill "$watchdog" 2>/dev/null || true
+	wait "$watchdog" 2>/dev/null || true
+}
+
+build() {
+	log "building lb and demo-backend into $WORK"
+	(cd "$ROOT" && go build -o "$WORK/lb" ./cmd/lb && go build -o "$WORK/demo-backend" ./cmd/demo-backend) ||
+		die "build"
+}
+
+# write_config: examples/lb.json with the ports replaced by the env overrides.
+write_config() {
+	sed -e "s/127\.0\.0\.1:8080/127.0.0.1:$LB_PORT/" \
+		-e "s/127\.0\.0\.1:9001/127.0.0.1:$B1_PORT/" \
+		-e "s/127\.0\.0\.1:9002/127.0.0.1:$B2_PORT/" \
+		"$ROOT/examples/lb.json" >"$WORK/lb.json"
+}
+
+# start_backend NAME PORT: start a demo backend, wait until it listens.
+# Sets PID_A or PID_B.
+start_backend() {
+	local name=$1 port=$2 pid
+	"$WORK/demo-backend" -addr "127.0.0.1:$port" -name "$name" 2>"$WORK/$name.log" &
+	pid=$!
+	if [ "$name" = a ]; then PID_A=$pid; else PID_B=$pid; fi
+	wait_for "$WAIT_SECS" logged_or_dead "$name" "listening on" "$pid" || true
+	if ! { logged "$name" "listening on" && alive "$pid"; }; then
+		die "backend $name did not start on port $port (port in use? set B1_PORT/B2_PORT)"
+	fi
+}
+
+start_all() {
+	build
+	write_config
+	start_backend a "$B1_PORT"
+	start_backend b "$B2_PORT"
+	"$WORK/lb" -config "$WORK/lb.json" 2>"$WORK/lb.log" &
+	PID_LB=$!
+	wait_for "$WAIT_SECS" logged_or_dead lb "msg=listening" "$PID_LB" || true
+	if ! { logged lb "msg=listening" && alive "$PID_LB"; }; then
+		die "lb did not start listening on port $LB_PORT (port in use? set LB_PORT)"
+	fi
+}
+
+lb_url() { echo "http://127.0.0.1:$LB_PORT/"; }
+
+# requests N: send N GETs to the lb; prints "status:body" for each, space
+# separated (status 000 when there was no answer).
+requests() {
+	local _ code body out=""
+	for _ in $(seq 1 "$1"); do
+		code=$(curl -s -o "$WORK/body" -w '%{http_code}' --max-time 5 "$(lb_url)") || true
+		body=""
+		if [ -f "$WORK/body" ]; then
+			body=$(tr -d '\n' <"$WORK/body")
+			rm -f "$WORK/body"
+		fi
+		out="$out $code:$body"
+	done
+	echo "${out# }"
+}
+
+cmd_up() {
+	start_all
+	log ""
+	log "Running: backend a on $B1_PORT, backend b on $B2_PORT, lb on $LB_PORT."
+	log "Try:     curl -si $(lb_url)"
+	log "Config:  $WORK/lb.json"
+	log "Stop with Ctrl-C. Logs follow."
+	log ""
+	tail -n +1 -f "$WORK/a.log" "$WORK/b.log" "$WORK/lb.log" &
+	PID_TAIL=$!
+	wait "$PID_LB" || true
+}
+
+cmd_check() {
+	local got
+
+	start_all
+	pass "startup: backends a ($B1_PORT) and b ($B2_PORT) up; lb listening on $LB_PORT"
+
+	got=$(requests 4)
+	if [ "$got" = "200:a 200:b 200:a 200:b" ]; then
+		pass "round robin: $got"
+	else
+		fail "round robin: got '$got', want '200:a 200:b 200:a 200:b'"
+	fi
+
+	stop_wait "$PID_A" TERM
+	PID_A=""
+	[ "$STATUS" = 0 ] || fail "backend a exited with $STATUS after SIGTERM, want 0"
+	wait_for "$WAIT_SECS" logged lb "backend is unhealthy.*127.0.0.1:$B1_PORT" ||
+		die "failover: lb did not mark backend a unhealthy within ${WAIT_SECS}s"
+	got=$(requests 4)
+	if [ "$got" = "200:b 200:b 200:b 200:b" ]; then
+		pass "failover: a stopped and marked unhealthy; $got"
+	else
+		fail "failover: got '$got', want '200:b 200:b 200:b 200:b'"
+	fi
+
+	stop_wait "$PID_B" TERM
+	PID_B=""
+	[ "$STATUS" = 0 ] || fail "backend b exited with $STATUS after SIGTERM, want 0"
+	wait_for "$WAIT_SECS" logged lb "backend is unhealthy.*127.0.0.1:$B2_PORT" ||
+		die "all down: lb did not mark backend b unhealthy within ${WAIT_SECS}s"
+	got=$(requests 1)
+	if [ "${got%%:*}" = 503 ]; then
+		pass "all down: $got"
+	else
+		fail "all down: got '$got', want status 503"
+	fi
+
+	stop_wait "$PID_LB" INT
+	PID_LB=""
+	if [ "$STATUS" = 0 ] && logged lb "msg=drained"; then
+		pass "shutdown: SIGINT, lb drained and exited 0"
+	else
+		fail "shutdown: lb exited with $STATUS after SIGINT, want 0 after \"drained\""
+	fi
+
+	if [ "$FAILED" -ne 0 ]; then
+		show_logs
+		log "smoke check FAILED"
+		exit 1
+	fi
+	log "smoke check passed"
+}
+
+case "${1:-}" in
+up) cmd_up ;;
+check) cmd_check ;;
+*)
+	echo "usage: $0 up|check" >&2
+	exit 2
+	;;
+esac

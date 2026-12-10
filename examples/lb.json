@@ -1,0 +1,15 @@
+{
+  "listen": "127.0.0.1:8080",
+  "backends": [
+    {"url": "http://127.0.0.1:9001"},
+    {"url": "http://127.0.0.1:9002"}
+  ],
+  "health_check": {
+    "path": "/healthz",
+    "interval": "1s",
+    "timeout": "500ms",
+    "rise": 2,
+    "fall": 2
+  },
+  "shutdown_timeout": "5s"
+}
