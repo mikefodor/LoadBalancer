@@ -26,27 +26,34 @@ STATUS=0
 MODE=""
 
 # cleanup runs on every exit. lb goes first: Ctrl-C already sent it SIGINT, and
-# a second signal would kill it mid-drain (ARCHITECTURE.md section 8), so we
-# wait for the drain instead. Then the other processes are stopped, each wait
+# killing it now would cut its drain short, so we wait for the drain (up to
+# WAIT_SECS). A second Ctrl-C or SIGTERM to this script during that wait sends
+# lb SIGKILL at once; lb cannot be stopped by a second SIGINT itself, because
+# background children of this script start with SIGINT ignored and lb restores
+# that after the first signal. Then the other processes are stopped, each wait
 # bounded by WAIT_SECS so a process that ignores TERM cannot hang the exit.
+FORCE=0
+forced_or_dead() { [ "$FORCE" = 1 ] || ! alive "$1"; }
 cleanup() {
 	local p rest=""
-	# A second Ctrl-C must not abort cleanup halfway. lb still gets it from the
-	# terminal and dies at once, which is the force behavior.
-	trap '' INT TERM
+	# Record a second signal instead of exiting, so cleanup always finishes.
+	trap 'FORCE=1' INT TERM
 	if [ -n "$PID_LB" ] && alive "$PID_LB"; then
 		# Give a signal that already reached lb a moment to show in its log. Only
 		# if lb is not shutting down (SIGTERM to this script, a failed check) do
 		# we start the shutdown ourselves.
 		wait_for 1 logged_or_dead lb "shutdown started" "$PID_LB" || true
-		if alive "$PID_LB" && ! logged lb "shutdown started"; then
+		if [ "$FORCE" = 0 ] && alive "$PID_LB" && ! logged lb "shutdown started"; then
 			kill -INT "$PID_LB" 2>/dev/null || true
 		fi
-		wait_for "$WAIT_SECS" dead "$PID_LB" || kill -KILL "$PID_LB" 2>/dev/null || true
+		wait_for "$WAIT_SECS" forced_or_dead "$PID_LB" || true
+		if alive "$PID_LB"; then
+			kill -KILL "$PID_LB" 2>/dev/null || true
+		fi
 		STATUS=0
 		wait "$PID_LB" 2>/dev/null || STATUS=$?
 		if [ "$MODE" = up ]; then
-			grep -E 'shutdown started|drained|timed out' "$WORK/lb.log" 2>/dev/null || true
+			# lb's shutdown lines already came through the live tail.
 			log "lb exited with $STATUS"
 		fi
 	fi

@@ -30,10 +30,11 @@ Try:     curl -si http://127.0.0.1:8080/
 
 `curl -s http://127.0.0.1:8080/` answers `a`, then `b`, then `a`, and so on. Stop a backend's
 process to watch failover in the lb log (`backend is unhealthy`). Ctrl-C stops everything. The script
-waits for lb to finish draining (up to `WAIT_SECS`), prints lb's `shutdown started` and `drained`
-lines and `lb exited with 0`, then stops the backends. It still exits 130 after Ctrl-C (143 after
-SIGTERM), whatever lb's own exit code was. A second Ctrl-C reaches lb and stops it at once; the
-script still finishes its cleanup.
+waits for lb to finish draining (up to `WAIT_SECS`); lb's `shutdown started` and `drained` lines
+show once, in the live log, followed by `lb exited with 0`. Then it stops the backends. It still
+exits 130 after Ctrl-C (143 after SIGTERM), whatever lb's own exit code was. A second Ctrl-C (or a
+SIGTERM) while it waits makes the script kill lb with SIGKILL at once, then finish its cleanup;
+lb's own handling cannot do this, because a second SIGINT does not stop it.
 
 ## `scripts/smoke.sh check`
 
