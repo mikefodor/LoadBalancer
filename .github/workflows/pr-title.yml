@@ -1,0 +1,38 @@
+name: PR title
+
+# Separate from ci.yml so that editing a PR description (which fires "edited")
+# re-runs only this cheap check and never cancels the Go tests.
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  title:
+    name: PR title
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      # Reject the merge/fixup/revert subjects the hook allows locally.
+      COMMIT_MSG_STRICT: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: PR title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          # Squash-merging appends " (#N)", so check the subject as it lands on main.
+          msg=$(mktemp)
+          printf '%s (#%s)\n' "$PR_TITLE" "$PR_NUMBER" > "$msg"
+          if ! .githooks/commit-msg "$msg"; then
+            echo "::error::PR title failed the commit-msg check"
+            exit 1
+          fi
