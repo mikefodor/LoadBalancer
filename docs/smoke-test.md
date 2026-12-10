@@ -7,7 +7,7 @@ It is not run in CI.
 
 ## Prerequisites
 
-- Go (the version in `go.mod`) and `curl`. The script is bash and works with macOS's bash 3.2.
+- Go (the version in `go.mod`) and `curl`. The script needs bash 5.3 or newer (for example Homebrew's `/usr/local/bin/bash`), not macOS's bash 3.2. Under an older bash it prints the required and found version and exits 1 before starting anything.
 - Free ports 8080, 9001 and 9002 on 127.0.0.1, or other ports set through the variables below.
 
 ## What it starts
@@ -29,8 +29,12 @@ Try:     curl -si http://127.0.0.1:8080/
 ```
 
 `curl -s http://127.0.0.1:8080/` answers `a`, then `b`, then `a`, and so on. Stop a backend's
-process to watch failover in the lb log (`backend is unhealthy`). Ctrl-C stops everything; lb drains
-and logs `drained`.
+process to watch failover in the lb log (`backend is unhealthy`). Ctrl-C stops everything. The script
+waits for lb to finish draining (up to `WAIT_SECS`); lb's `shutdown started` and `drained` lines
+show once, in the live log, followed by `lb exited with 0`. Then it stops the backends. It still
+exits 130 after Ctrl-C (143 after SIGTERM), whatever lb's own exit code was. A second Ctrl-C (or a
+SIGTERM) while it waits makes the script kill lb with SIGKILL at once, then finish its cleanup;
+lb's own handling cannot do this, because a second SIGINT does not stop it.
 
 ## `scripts/smoke.sh check`
 
@@ -55,7 +59,8 @@ smoke check passed
 ```
 
 It exits 0 when every step passes and 1 otherwise, printing the last lines of each log on failure.
-Every process it started is stopped on exit, including on failure or Ctrl-C.
+Every process it started is stopped on exit, including on failure or Ctrl-C. Waits are polled
+against a deadline, so no helper `sleep` is left behind.
 
 ## Variables
 
@@ -64,7 +69,7 @@ Every process it started is stopped on exit, including on failure or Ctrl-C.
 | `LB_PORT` | 8080 | lb listen port |
 | `B1_PORT` | 9001 | backend `a` port |
 | `B2_PORT` | 9002 | backend `b` port |
-| `WAIT_SECS` | 15 | Upper bound for each wait (startup, ejection, exit) |
+| `WAIT_SECS` | 15 | Upper bound for each wait (startup, ejection, exit, lb drain on Ctrl-C); a process still running after it is killed |
 
 ## Running each piece by hand
 
