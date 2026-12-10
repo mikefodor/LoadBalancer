@@ -6,7 +6,14 @@
 #   scripts/smoke.sh check   start everything, run the checks, stop, exit 0 or 1
 #
 # Needs only go and curl. Ports: LB_PORT (8080), B1_PORT (9001), B2_PORT (9002).
-# Written for bash 3.2 (macOS /bin/bash): no associative arrays, no wait -n.
+# Needs bash 5.3 or newer: older bash does not run a second INT trap during
+# cleanup, so a second Ctrl-C could not kill lb.
+
+# Checked before anything starts, with syntax that older bash also parses.
+if [ "${BASH_VERSINFO[0]}" -lt 5 ] || { [ "${BASH_VERSINFO[0]}" -eq 5 ] && [ "${BASH_VERSINFO[1]}" -lt 3 ]; }; then
+	echo "smoke.sh needs bash 5.3 or newer; this is bash $BASH_VERSION (e.g. run it with /usr/local/bin/bash)" >&2
+	exit 1
+fi
 set -euo pipefail
 
 LB_PORT=${LB_PORT:-8080}

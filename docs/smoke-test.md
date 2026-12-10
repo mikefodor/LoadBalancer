@@ -7,7 +7,7 @@ It is not run in CI.
 
 ## Prerequisites
 
-- Go (the version in `go.mod`) and `curl`. The script is bash and works with macOS's bash 3.2.
+- Go (the version in `go.mod`) and `curl`. The script needs bash 5.3 or newer (for example Homebrew's `/usr/local/bin/bash`), not macOS's bash 3.2. Under an older bash it prints the required and found version and exits 1 before starting anything.
 - Free ports 8080, 9001 and 9002 on 127.0.0.1, or other ports set through the variables below.
 
 ## What it starts
