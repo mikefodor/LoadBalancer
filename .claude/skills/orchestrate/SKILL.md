@@ -20,14 +20,24 @@ which mode to run in; the modes are defined in its file in `.claude/agents/`.
 | unblocker | `issue-unblocker` | (single job) | from its file | no |
 
 "Planner" and "builder" below are two separate `implementer` agents: one plans, a new one
-builds. Never change any model except the two overrides above. At plan approval, the user may
-name a different builder model (Opus suits concurrency-heavy or integration work).
+builds. Never change any model except the two overrides above. At plan approval, or together
+with the skip decision when the planner is skipped, the user may name a different builder model
+(Opus suits concurrency-heavy or integration work).
 
 ## Before starting
 - Each issue must be labeled `status:ready`, and the checkout must be clean on an up-to-date
   `main`. If not, stop and say why.
 - If you cannot override a model or use worktree isolation, stop and tell the user before
   starting anything.
+
+## Small changes
+Offer to skip the planner only when the issue's Scope names exactly one file and its Acceptance
+criteria describe no runtime behavior (a doc, a skill or agent file, a config). Otherwise run the
+planner and ask nothing. Offer it as a numbered decision, together with the choice of builder
+model. The planner runs unless the user says an explicit yes. On yes, post a comment on the
+issue, `[plan] Skipped: <one-line reason>, approved by the user`, and have the builder build
+from the issue's Acceptance criteria and How to verify. Review, fix, verify and the merge gate
+are unchanged.
 
 ## Asking the user for decisions
 - Number every item with its issue: `#<issue>-1`, `#<issue>-2`, ...
@@ -45,13 +55,29 @@ nothing, and an unchanged worktree is deleted as soon as the agent finishes). Te
   that can't have a Go test (a script, a manual check), say how the bug can be seen before the
   fix and not after it.
 
-Show the plan and wait for approval or changes. Then post the approved plan as a comment on the
-issue, starting with `[plan] Approved:`. Keep each planner available: it owns its plan.
+Show the plan and wait for the answers to its numbered items. Answers to numbered items
+(`#N-1`, ...) are not approval. After them, ask "Approve the plan?" in so many words, and post
+the plan as a comment on the issue, starting with `[plan] Approved:`, only after an explicit yes.
+If the reply is ambiguous, ask again. Approval is per issue. Keep each planner available: it
+owns its plan.
+
+## 1a. Nothing to do
+If the planner reports every acceptance criterion already met on `main`, skip build and review.
+Re-run the issue's How to verify yourself on a clean, up-to-date `main` (here there is no PR, so
+no reviewer gives a second run). Show a table: criterion | met? | evidence.
+- If any criterion is not met or unverified, stop and tell the user. Do not ask to close; the
+  issue likely goes back to the normal plan and build path.
+- Only if every criterion is met, ask "Close #N as completed?" and wait for an explicit yes. Then
+  run `gh issue close N --reason completed --comment '<evidence>'`, with the `main` sha, the
+  criteria table and the verify output in the comment. Never close as `not planned`.
+- Run `issue-unblocker`, as after a merge, only after an actual close. A "no" or a stop does not
+  run it.
 
 ## 2. Build
 Start a builder per issue: a NEW `implementer` in build mode, with worktree isolation,
-following the approved plan comment. Tell it:
-- first test every fact the plan marks as assumed, and stop and report if one is false;
+following the approved plan comment (or the issue itself, if the planner was skipped). Tell it:
+- first test every fact the plan marks as assumed, and stop and report if one is false (only
+  when there is a plan; with a skipped planner, it builds from the issue);
 - if something still fails or is unreliable after 3 attempts, stop and report;
 - if the plan does not fit, stop and report; anything beyond the plan goes in the PR description
   as a candidate new issue, not into the code.
@@ -60,6 +86,8 @@ With several issues, run the builds at the same time. Give a one-line update whe
 and CI is green.
 
 ## When the builder stops or disagrees
+With a skipped planner, send the builder's report straight to the user.
+
 1. Send its report to the same planner (resume it so it keeps its context; if you can't, start
    a new planner and give it the approved plan comment and the report). Ask: keep the plan, or
    change it and how, with a one-line reason.
@@ -101,5 +129,7 @@ into its branch (no rebase or force-push) and get CI green again. When all PRs a
 ## Updates and final report
 At each step, give a one- or two-line update naming the issue. At the end, give a table per
 issue: agent and model per step, time, tokens and tool uses (token counts of resumed agents are
-running totals), CI failures, findings by severity, accepted and rejected findings, plan changes,
-and moments that needed the user. Then list anything that went wrong.
+running totals; include the `issue-unblocker` row, and write "not reported" for any number the
+Agent result doesn't give), CI failures, findings by severity, accepted and rejected findings,
+plan changes, and moments that needed the user. Show a "nothing to do" close or a skipped planner
+as the outcome for that step. Then list anything that went wrong.
