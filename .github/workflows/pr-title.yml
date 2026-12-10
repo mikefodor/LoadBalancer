@@ -24,6 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Untrusted values reach the shell through env, never ${{ }} inside run.
       - name: PR title
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
