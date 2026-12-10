@@ -26,7 +26,7 @@ Module path: `github.com/mikefodor/LoadBalancer`.
 
 | Path | Responsibility |
 |---|---|
-| `cmd/lb/main.go` | `main` calls `run(ctx, args, onListening func(net.Addr)) error`, which loads config, wires components, runs the startup probe round, opens the listener, reports its address through `onListening` (nil in production; tests use it to learn the port) and owns shutdown ordering. |
+| `cmd/lb/main.go` | `main` calls `run(ctx, args, onListening func(net.Addr)) error`, which loads config, wires components, runs the startup probe round, opens the listener, reports its address through `onListening` (nil in production; tests use it to learn the port) and owns shutdown ordering. The only flag is `-config <path>`, which is required; extra arguments are an error, and `-h` prints usage and exits 0. The logger is a `log/slog` text handler to stderr at info level, passed explicitly to every component (no `slog.SetDefault`). `main` prints a returned error as `lb: <err>` and exits 1. |
 | `internal/config` | Load and validate the JSON config; `Duration` type. |
 | `internal/backend` | `Backend` (URL plus health flag) and `Pool`. |
 | `internal/balancer` | `Balancer` interface and `RoundRobin`. |
@@ -34,6 +34,7 @@ Module path: `github.com/mikefodor/LoadBalancer`.
 | `internal/proxy` | The `http.Handler`: pick, forward, map errors. |
 | `internal/server` | HTTP serving: `Run(ctx, ln, h, opts)` serves `h` on `ln` until ctx is canceled, then drains. |
 | `internal/testutil` | Test helpers, such as `WaitFor`. |
+| `cmd/demo-backend` | Dev-only tool, not part of the load balancer: an HTTP server whose every path answers 200 with its `-name`, logging each request. Used by `scripts/smoke.sh` (§9). |
 
 The packages live in `internal/` because no other Go project needs to import our code as a library.
 That is a Go visibility rule only. It does not change who can send traffic to the load balancer: any
@@ -420,11 +421,15 @@ sequenceDiagram
     participant HS as http.Server
 
     M->>HC: Init(ctx): startup probe round
+    alt ctx canceled during Init
+        M->>OS: return nil without listening (exit 0)
+    end
     M->>M: net.Listen(listen)
-    M->>HC: go Run(checkerCtx)
-    M->>S: go Run(ctx, listener, proxy handler, opts)
+    Note over M: log "listening" addr=…; onListening(addr) if non-nil
+    M->>HC: go Run(checkerCtx), checkerCtx = WithCancel(WithoutCancel(ctx))
+    M->>S: Run(ctx, listener, proxy handler, opts) (blocks)
     OS->>M: SIGINT / SIGTERM
-    Note over M: ctx canceled; stop() so a second signal kills immediately
+    Note over M: ctx canceled; context.AfterFunc calls stop(),<br/>so a second signal kills immediately
     S->>HS: Shutdown(WithTimeout(WithoutCancel(ctx), shutdown_timeout))
     Note over HS: close listener, close idle conns,<br/>wait for active requests
     alt drained in time
@@ -438,13 +443,19 @@ sequenceDiagram
     M->>OS: exit 0 or 1
 ```
 
-- The signal context comes from `signal.NotifyContext`. After the first signal, `run` calls its
-  `stop()`, which restores default signal handling, so a second Ctrl-C exits immediately instead of
-  waiting out the drain.
+- The signal context comes from `signal.NotifyContext`. `context.AfterFunc(ctx, stop)` calls its
+  `stop()` as soon as the context is canceled, which restores default signal handling, so a second
+  Ctrl-C exits immediately instead of waiting out the drain.
+- A signal during the startup round makes `Checker.Init` return early; `run` then returns nil
+  without opening the listener.
 - The shutdown deadline is derived from `context.WithoutCancel(ctx)`. Deriving it from the
   already-canceled signal context would make `Shutdown` return at once without draining anything.
-- The health checker has its own context, canceled only **after** the drain, so requests during the
-  drain are still routed by current health.
+- The health checker has its own context, `context.WithCancel(context.WithoutCancel(ctx))`, canceled
+  only **after** the drain, so requests during the drain are still routed by current health. `run`
+  then waits for `Checker.Run` to return before returning itself, on every path.
+- Every timeout reaching `proxy`, `server` and `health` is mapped from the validated config, which
+  guarantees each is > 0. Go reads a zero timeout as "no timeout", so no zero may reach them;
+  `proxy.New` applies no defaults of its own.
 - Because v1 never hijacks connections (no upgrades, §5), `Shutdown` tracks and drains every
   connection.
 - `http.Server` sets `ReadHeaderTimeout` (slow-header protection) and `IdleTimeout`. There is
@@ -471,7 +482,10 @@ Everything runs under `go test -race`. Nothing uses `time.Sleep` to wait for sta
 | `health` | **State machine** under `synctest.Test` with a fake `probe` func the test controls: startup pass leads to healthy, startup fail leads to unhealthy, then `rise` and `fall` transitions as fake time advances. `Run` returns after cancel. **Single HTTP probe** against `httptest`: 2xx passes; 5xx, 3xx (not followed), timeout and connection refused fail; the probe URL is joined correctly. **`Init` timing** under `synctest`, with a fake probe that blocks until its context is canceled: `Init` returns after exactly one probe timeout and leaves the backend unhealthy. |
 | `proxy` | The fake backend sends each received request to a channel. Assert XFF appended to an existing chain, XFH equals the original Host, the backend receives its own host as Host, and path and query pass through. Round-robin across two backends; `done` is called exactly once per request, including on panic. **Error classification** uses an injected dialer that returns a synthetic `*net.OpError{Op: "dial"}`: refused and dial timeout both map to 502, with no second backend contacted. One end-to-end test uses a real started-then-closed `httptest.Server` for "connection refused"; there is a rare chance another test grabs the same port. All unhealthy gives 503. The 504 backend blocks until `r.Context().Done()`, so `httptest.Server.Close` (which waits for handlers) doesn't hang. A canceled client gets nothing written. A 103 followed by a failure still produces a 502. **Upgrades:** a request with `Connection: Upgrade` and `Upgrade: websocket` reaches the backend without the `Upgrade` header and no connection is hijacked; a backend that answers 101 anyway produces a 502. |
 | `server` | A backend blocks on a channel. Start a request, cancel ctx, assert new connections are refused, unblock, assert the in-flight request got 200 and `Run` returned nil. A second case asserts a forced close and an error after `shutdown_timeout`. |
-| `cmd/lb` | `run` with a temp config listening on `127.0.0.1:0`; the test learns the real address through `onListening`. Assert the startup round finishes before the port accepts, and the checker stops after the server drains. |
+| `cmd/lb` | `run` with a temp config listening on `127.0.0.1:0`; the test learns the real address through `onListening`. Assert the startup round finishes before the port accepts, and the checker stops after the server drains. The checker keeps probing during the drain, and `run` waits for it: a package-level test hook, `runChecker` (defaulting to `(*health.Checker).Run`), lets the test hold the checker goroutine open after `Run` returns and assert `run` has not returned. **Mapping:** every config field reaches its options struct, and every mapped `time.Duration` is > 0 for both a defaults-only and a full config. **Errors:** invalid config (naming the field), bad flags, port in use, shutdown timeout; none of them calls `onListening`. **End-to-end:** two healthy `httptest` backends get alternating 200s; all unhealthy gives 503. **Child process** (the test binary re-runs itself as `lb`, Unix only): invalid config exits 1, SIGTERM exits 0, and repeated SIGINT during a long drain kills the process by signal. |
+| `cmd/demo-backend` | Answers 200 with its name on every path and logs the request; `run` returns nil and stops accepting after cancel. |
+
+**Smoke test** (`scripts/smoke.sh check`, [docs/smoke-test.md](docs/smoke-test.md)): builds `lb` and `cmd/demo-backend`, runs them on real ports and checks round-robin, failover after a backend stops, 503 with all backends down, and a clean SIGINT shutdown. It complements the Go tests, which use `httptest`, and is run by hand, not in CI.
 
 ## 10. Extension points (not in v1)
 
@@ -570,3 +584,7 @@ hijacks the client connection and pipes bytes both ways. Two things change:
 | Probe abstraction | Unexported `probe` func field on `Checker`; backends stay URLs | Enough for testing the state machine; an exported `Prober` and a non-URL address wait for TCP. |
 | Resource limits | Known gaps, documented in §7, not bounded in v1 | Doing it without cutting off streaming needs idle-progress deadlines; deferred. |
 | Shutdown ordering | Owned by `cmd/lb run`: drain HTTP, then stop health checks | `server` stays independent of `health`; reusable for a TCP front end. |
+| Zero timeouts | Every timeout is mapped from the validated config (each > 0) and tested; `proxy.New` applies no defaults | A second source of defaults in `proxy.New` could drift from `config`'s. |
+| Command line and logging | Required `-config <path>`; `-h` exits 0; slog text handler to stderr at info level, passed explicitly | Standard library only; explicit loggers keep components testable and avoid global state. |
+| Signal during startup | `run` returns nil without listening | The operator asked to stop; that is not a failure. |
+| `runChecker` test hook | Package-level variable in `cmd/lb`, defaulting to `(*health.Checker).Run` | A goroutine-stack scan caught a missing wait for the checker in only 40–64% of runs; the hook makes the failure reliable. |
