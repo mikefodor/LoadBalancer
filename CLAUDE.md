@@ -6,12 +6,12 @@ choice, say why in one or two sentences.
 
 ## Commands
 - Build: `go build ./...`
-- Test: `go test -race ./...`
+- Test: `go test -race -timeout 2m ./...`
 - Vet: `go vet ./...`
 - Format check: `gofmt -l .` (must print nothing)
 
 ## Definition of done
-A change is done only when format check, vet, and `go test -race ./...` all pass,
+A change is done only when format check, vet, and `go test -race -timeout 2m ./...` all pass,
 and you have shown the output. "Should work" is not done.
 
 ## Conventions
