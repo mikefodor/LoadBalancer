@@ -20,8 +20,9 @@ which mode to run in; the modes are defined in its file in `.claude/agents/`.
 | unblocker | `issue-unblocker` | (single job) | from its file | no |
 
 "Planner" and "builder" below are two separate `implementer` agents: one plans, a new one
-builds. Never change any model except the two overrides above. At plan approval, the user may
-name a different builder model (Opus suits concurrency-heavy or integration work).
+builds. Never change any model except the two overrides above. At plan approval, or together
+with the skip decision when the planner is skipped, the user may name a different builder model
+(Opus suits concurrency-heavy or integration work).
 
 ## Before starting
 - Each issue must be labeled `status:ready`, and the checkout must be clean on an up-to-date
@@ -32,10 +33,11 @@ name a different builder model (Opus suits concurrency-heavy or integration work
 ## Small changes
 Offer to skip the planner only when the issue's Scope names exactly one file and its Acceptance
 criteria describe no runtime behavior (a doc, a skill or agent file, a config). Otherwise run the
-planner and ask nothing. Offer it as a numbered decision. The planner runs unless the user says
-an explicit yes. On yes, post a comment on the issue, `[plan] Skipped: <one-line reason>,
-approved by the user`, and have the builder build from the issue's Acceptance criteria and How
-to verify. Review, fix, verify and the merge gate are unchanged.
+planner and ask nothing. Offer it as a numbered decision, together with the choice of builder
+model. The planner runs unless the user says an explicit yes. On yes, post a comment on the
+issue, `[plan] Skipped: <one-line reason>, approved by the user`, and have the builder build
+from the issue's Acceptance criteria and How to verify. Review, fix, verify and the merge gate
+are unchanged.
 
 ## Asking the user for decisions
 - Number every item with its issue: `#<issue>-1`, `#<issue>-2`, ...
@@ -62,11 +64,14 @@ owns its plan.
 ## 1a. Nothing to do
 If the planner reports every acceptance criterion already met on `main`, skip build and review.
 Re-run the issue's How to verify yourself on a clean, up-to-date `main` (here there is no PR, so
-no reviewer gives a second run). Show a table: criterion | met? | evidence. Ask "Close #N as
-completed?" and wait for an explicit yes. Then run `gh issue close N --reason completed --comment
-'<evidence>'`, with the `main` sha, the criteria table and the verify output in the comment.
-Never close as `not planned`. If any criterion is unverified, or the answer is no, stop and ask
-the user. Then run `issue-unblocker`, as after a merge.
+no reviewer gives a second run). Show a table: criterion | met? | evidence.
+- If any criterion is not met or unverified, stop and tell the user. Do not ask to close; the
+  issue likely goes back to the normal plan and build path.
+- Only if every criterion is met, ask "Close #N as completed?" and wait for an explicit yes. Then
+  run `gh issue close N --reason completed --comment '<evidence>'`, with the `main` sha, the
+  criteria table and the verify output in the comment. Never close as `not planned`.
+- Run `issue-unblocker`, as after a merge, only after an actual close. A "no" or a stop does not
+  run it.
 
 ## 2. Build
 Start a builder per issue: a NEW `implementer` in build mode, with worktree isolation,
@@ -125,6 +130,6 @@ into its branch (no rebase or force-push) and get CI green again. When all PRs a
 At each step, give a one- or two-line update naming the issue. At the end, give a table per
 issue: agent and model per step, time, tokens and tool uses (token counts of resumed agents are
 running totals; include the `issue-unblocker` row, and write "not reported" for any number the
-Agent result doesn't give), CI failures, findings by severity, accepted and rejected findings, plan changes,
-and moments that needed the user. Show a "nothing to do" close or a skipped planner as the
-outcome for that step. Then list anything that went wrong.
+Agent result doesn't give), CI failures, findings by severity, accepted and rejected findings,
+plan changes, and moments that needed the user. Show a "nothing to do" close or a skipped planner
+as the outcome for that step. Then list anything that went wrong.
