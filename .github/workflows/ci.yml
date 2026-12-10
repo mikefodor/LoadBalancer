@@ -23,6 +23,8 @@ jobs:
   go:
     name: Format, vet, test
     runs-on: ubuntu-latest
+    # Well above setup plus the 2m test timeout, far below GitHub's 6h default.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
 
@@ -43,7 +45,8 @@ jobs:
         run: go vet ./...
 
       - name: go test -race
-        run: go test -race ./...
+        # A hung test fails after 2m instead of Go's default 10m.
+        run: go test -race -timeout 2m ./...
 
   commits:
     name: Conventional Commits
