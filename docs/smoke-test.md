@@ -29,8 +29,11 @@ Try:     curl -si http://127.0.0.1:8080/
 ```
 
 `curl -s http://127.0.0.1:8080/` answers `a`, then `b`, then `a`, and so on. Stop a backend's
-process to watch failover in the lb log (`backend is unhealthy`). Ctrl-C stops everything; lb drains
-and logs `drained`.
+process to watch failover in the lb log (`backend is unhealthy`). Ctrl-C stops everything. The script
+waits for lb to finish draining (up to `WAIT_SECS`), prints lb's `shutdown started` and `drained`
+lines and `lb exited with 0`, then stops the backends. It still exits 130 after Ctrl-C (143 after
+SIGTERM), whatever lb's own exit code was. A second Ctrl-C reaches lb and stops it at once; the
+script still finishes its cleanup.
 
 ## `scripts/smoke.sh check`
 
@@ -55,7 +58,8 @@ smoke check passed
 ```
 
 It exits 0 when every step passes and 1 otherwise, printing the last lines of each log on failure.
-Every process it started is stopped on exit, including on failure or Ctrl-C.
+Every process it started is stopped on exit, including on failure or Ctrl-C. Waits are polled
+against a deadline, so no helper `sleep` is left behind.
 
 ## Variables
 
@@ -64,7 +68,7 @@ Every process it started is stopped on exit, including on failure or Ctrl-C.
 | `LB_PORT` | 8080 | lb listen port |
 | `B1_PORT` | 9001 | backend `a` port |
 | `B2_PORT` | 9002 | backend `b` port |
-| `WAIT_SECS` | 15 | Upper bound for each wait (startup, ejection, exit) |
+| `WAIT_SECS` | 15 | Upper bound for each wait (startup, ejection, exit, lb drain on Ctrl-C); a process still running after it is killed |
 
 ## Running each piece by hand
 

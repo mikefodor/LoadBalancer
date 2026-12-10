@@ -23,12 +23,45 @@ PID_A="" PID_B="" PID_LB="" PID_TAIL=""
 FAILED=0
 STATUS=0
 
+MODE=""
+
+# cleanup runs on every exit. lb goes first: Ctrl-C already sent it SIGINT, and
+# a second signal would kill it mid-drain (ARCHITECTURE.md section 8), so we
+# wait for the drain instead. Then the other processes are stopped, each wait
+# bounded by WAIT_SECS so a process that ignores TERM cannot hang the exit.
 cleanup() {
-	local p
-	for p in $PID_TAIL $PID_LB $PID_A $PID_B; do
-		kill -TERM "$p" 2>/dev/null || true
+	local p rest=""
+	# A second Ctrl-C must not abort cleanup halfway. lb still gets it from the
+	# terminal and dies at once, which is the force behavior.
+	trap '' INT TERM
+	if [ -n "$PID_LB" ] && alive "$PID_LB"; then
+		# Give a signal that already reached lb a moment to show in its log. Only
+		# if lb is not shutting down (SIGTERM to this script, a failed check) do
+		# we start the shutdown ourselves.
+		wait_for 1 logged_or_dead lb "shutdown started" "$PID_LB" || true
+		if alive "$PID_LB" && ! logged lb "shutdown started"; then
+			kill -INT "$PID_LB" 2>/dev/null || true
+		fi
+		wait_for "$WAIT_SECS" dead "$PID_LB" || kill -KILL "$PID_LB" 2>/dev/null || true
+		STATUS=0
+		wait "$PID_LB" 2>/dev/null || STATUS=$?
+		if [ "$MODE" = up ]; then
+			grep -E 'shutdown started|drained|timed out' "$WORK/lb.log" 2>/dev/null || true
+			log "lb exited with $STATUS"
+		fi
+	fi
+	for p in $PID_TAIL $PID_A $PID_B; do
+		if alive "$p"; then
+			kill -TERM "$p" 2>/dev/null || true
+			rest="$rest $p"
+		fi
 	done
-	for p in $PID_TAIL $PID_LB $PID_A $PID_B; do
+	# shellcheck disable=SC2086 # rest is a space-separated list of PIDs
+	wait_for "$WAIT_SECS" all_dead $rest || true
+	for p in $rest; do
+		kill -KILL "$p" 2>/dev/null || true
+	done
+	for p in $PID_TAIL $PID_A $PID_B; do
 		wait "$p" 2>/dev/null || true
 	done
 	rm -rf "$WORK"
@@ -75,6 +108,15 @@ wait_for() {
 }
 
 alive() { kill -0 "$1" 2>/dev/null; }
+dead() { ! alive "$1"; }
+# all_dead PID...: none of the PIDs is running (true for an empty list).
+all_dead() {
+	local p
+	for p in "$@"; do
+		if alive "$p"; then return 1; fi
+	done
+	return 0
+}
 # logged NAME PATTERN: the process log NAME.log has a line matching PATTERN.
 logged() { grep -q -- "$2" "$WORK/$1.log"; }
 # logged_or_dead NAME PATTERN PID: also stop waiting if the process died.
@@ -82,20 +124,14 @@ logged_or_dead() { logged "$1" "$2" || ! alive "$3"; }
 
 # stop_wait PID SIG: send SIG and wait for PID to exit, killing it after
 # WAIT_SECS. Sets STATUS to its exit status. Not for use in $(...): a subshell
-# cannot wait for this shell's children.
+# cannot wait for this shell's children. It polls against a deadline instead of
+# running a background sleep, so there is nothing to orphan.
 stop_wait() {
-	local pid=$1 sig=$2 watchdog
+	local pid=$1 sig=$2
 	STATUS=0
 	kill -"$sig" "$pid"
-	# Output to /dev/null so the orphaned sleep never holds a pipe open.
-	(
-		sleep "$WAIT_SECS"
-		kill -KILL "$pid" 2>/dev/null
-	) >/dev/null 2>&1 &
-	watchdog=$!
+	wait_for "$WAIT_SECS" dead "$pid" || kill -KILL "$pid" 2>/dev/null || true
 	wait "$pid" || STATUS=$?
-	kill "$watchdog" 2>/dev/null || true
-	wait "$watchdog" 2>/dev/null || true
 }
 
 build() {
@@ -157,6 +193,7 @@ requests() {
 }
 
 cmd_up() {
+	MODE=up
 	start_all
 	log ""
 	log "Running: backend a on $B1_PORT, backend b on $B2_PORT, lb on $LB_PORT."
