@@ -6,7 +6,6 @@ import (
 	"bufio"
 	"errors"
 	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"strings"
@@ -35,6 +34,7 @@ type child struct {
 	cmd     *exec.Cmd
 	addr    chan string   // the address from the "listening" log line
 	stderr  chan struct{} // closed when stderr reaches EOF (the child exited)
+	drain   chan struct{} // closed when server.Run logs "shutdown started"
 	logTail *strings.Builder
 }
 
@@ -46,7 +46,7 @@ func startChild(t *testing.T, args ...string) *child {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &child{cmd: cmd, addr: make(chan string, 1), stderr: make(chan struct{}), logTail: &strings.Builder{}}
+	c := &child{cmd: cmd, addr: make(chan string, 1), stderr: make(chan struct{}), drain: make(chan struct{}), logTail: &strings.Builder{}}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -57,10 +57,15 @@ func startChild(t *testing.T, args ...string) *child {
 	})
 	go func() {
 		defer close(c.stderr)
+		draining := false
 		sc := bufio.NewScanner(pipe)
 		for sc.Scan() {
 			line := sc.Text()
 			c.logTail.WriteString(line + "\n") // read only after stderr closes
+			if !draining && strings.Contains(line, `msg="shutdown started"`) {
+				draining = true
+				close(c.drain)
+			}
 			if !strings.Contains(line, "msg=listening") {
 				continue
 			}
@@ -86,6 +91,18 @@ func (c *child) waitAddr(t *testing.T) string {
 		t.Fatal("child did not log a listening address")
 	}
 	return ""
+}
+
+// waitDrain waits until the child logs that its graceful drain started.
+func (c *child) waitDrain(t *testing.T) {
+	t.Helper()
+	select {
+	case <-c.drain:
+	case <-c.stderr:
+		t.Fatalf("child exited instead of starting a graceful drain:\n%s", c.logTail)
+	case <-time.After(waitTimeout):
+		t.Fatal("child did not log \"shutdown started\"")
+	}
 }
 
 // wait waits for the child to exit and returns its status.
@@ -117,18 +134,20 @@ func TestMainExitCodes(t *testing.T) {
 		}
 	})
 
-	t.Run("SIGTERM exits 0", func(t *testing.T) {
-		t.Parallel()
-		be := okBackend(t, "a")
-		c := startChild(t, "-config", writeConfig(t, baseConfig(be.URL)))
-		c.waitAddr(t)
-		if err := c.cmd.Process.Signal(syscall.SIGTERM); err != nil {
-			t.Fatal(err)
-		}
-		if ws := c.wait(t); ws.Signaled() || ws.ExitStatus() != 0 {
-			t.Fatalf("status %v, want exit 0\n%s", ws, c.logTail)
-		}
-	})
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT} {
+		t.Run(sig.String()+" exits 0", func(t *testing.T) {
+			t.Parallel()
+			be := okBackend(t, "a")
+			c := startChild(t, "-config", writeConfig(t, baseConfig(be.URL)))
+			c.waitAddr(t)
+			if err := c.cmd.Process.Signal(sig); err != nil {
+				t.Fatal(err)
+			}
+			if ws := c.wait(t); ws.Signaled() || ws.ExitStatus() != 0 {
+				t.Fatalf("status %v, want exit 0\n%s", ws, c.logTail)
+			}
+		})
+	}
 }
 
 func TestSecondSignalKills(t *testing.T) {
@@ -140,15 +159,17 @@ func TestSecondSignalKills(t *testing.T) {
 	addr := c.waitAddr(t)
 
 	// Held in flight, so after the first signal the drain would take 1m.
-	go func() {
-		if resp, err := http.Get("http://" + addr + "/slow"); err == nil {
-			resp.Body.Close()
-		}
-	}()
-	<-inFlight
+	waitInFlight(t, inFlight, startSlowGet(addr))
 
-	// Keep sending SIGINT: the first starts the drain, and one sent after
-	// run's stop() must kill the process instead of being caught.
+	// The first SIGINT must start a graceful drain, not kill the process.
+	if err := c.cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatal(err)
+	}
+	c.waitDrain(t)
+
+	// Keep sending SIGINT: one sent after run's stop() must kill the process
+	// instead of being caught. Repeating covers the short gap between the
+	// drain starting and stop() restoring default handling.
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
 	deadline := time.After(waitTimeout)

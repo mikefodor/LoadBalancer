@@ -389,6 +389,20 @@ func slowBackend(t *testing.T) (srv *httptest.Server, inFlight <-chan struct{}, 
 	return srv, in, releaseFn, probes
 }
 
+// waitInFlight waits until the GET /slow whose result is res reaches the
+// backend. It fails the test if the request finishes first (for example, a
+// 503 because no backend is healthy) or nothing arrives within waitTimeout.
+func waitInFlight(t *testing.T, inFlight <-chan struct{}, res <-chan error) {
+	t.Helper()
+	select {
+	case <-inFlight:
+	case err := <-res:
+		t.Fatalf("GET /slow finished before reaching the backend: %v", err)
+	case <-time.After(waitTimeout):
+		t.Fatal("GET /slow did not reach the backend")
+	}
+}
+
 // startSlowGet sends GET addr/slow in a goroutine and returns its result.
 func startSlowGet(addr string) <-chan error {
 	res := make(chan error, 1)
@@ -414,8 +428,7 @@ func TestRunShutdownTimeout(t *testing.T) {
 
 	r := startRun(t, writeConfig(t, cfg))
 	addr := r.addr(t)
-	_ = startSlowGet(addr)
-	<-inFlight
+	waitInFlight(t, inFlight, startSlowGet(addr))
 	r.cancel()
 	if err := r.wait(t); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("run = %v, want context.DeadlineExceeded", err)
@@ -466,7 +479,7 @@ func TestRunCheckerStopsAfterDrain(t *testing.T) {
 	t.Cleanup(release) // on failure, before startRun's cleanup waits for the drain
 	addr := r.addr(t)
 	res := startSlowGet(addr)
-	<-inFlight
+	waitInFlight(t, inFlight, res)
 	r.cancel()
 
 	// (a) The checker keeps probing during the drain.
