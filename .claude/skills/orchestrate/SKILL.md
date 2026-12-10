@@ -27,7 +27,7 @@ pass results between them, and bring decisions to the user.
   issue it is about, ask. Do not guess.
 
 ## 1. Plan
-Start one planner per issue, with no worktree (plan mode changes nothing, and an unchanged
+Start one planner (`implementer`, plan mode) per issue, with no worktree (plan mode changes nothing, and an unchanged
 worktree is deleted as soon as the agent finishes). Tell it to:
 - mark every fact the plan depends on as **verified** (show the command it ran and its output)
   or **assumed**;
@@ -39,7 +39,7 @@ Show the plan and wait for approval or changes. Then post the approved plan as a
 issue, starting with `[plan] Approved:`. Keep each planner available: it owns its plan.
 
 ## 2. Build
-Start a NEW implementer per issue in build mode, with worktree isolation, following the approved
+Start a builder per issue: a NEW `implementer` in build mode, with worktree isolation, following the approved
 plan comment. Tell it:
 - first test every fact the plan marks as assumed, and stop and report if one is false;
 - if something still fails or is unreliable after 3 attempts, stop and report;
@@ -62,7 +62,7 @@ and CI is green.
 5. Post any change to the plan as a comment on the issue, starting with `[plan] Amended:`.
 
 ## 3. Review
-When a PR is green, start a reviewer on it in review mode; don't wait for other PRs. Show its
+When a PR is green, start a `reviewer` on it in review mode; don't wait for other PRs. Show its
 findings as a table: number, severity, one-line summary, and your recommendation (accept or
 reject, with a one-line reason). A Nit that contradicts the approved plan: recommend rejecting it
 unless it names a concrete failure. Wait for the user's decisions on that PR.
@@ -86,7 +86,7 @@ verify. With several PRs, the user merges one at a time.
 Run `git tidy-merge` and report anything it lists under "kept". With other PRs still open, check
 whether each now conflicts with `main`; if one does, continue its builder to merge `origin/main`
 into its branch (no rebase or force-push) and get CI green again. When all PRs are merged, start
-issue-unblocker and show its report.
+`issue-unblocker` and show its report.
 
 ## Updates and final report
 At each step, give a one- or two-line update naming the issue. At the end, give a table per
