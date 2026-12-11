@@ -41,3 +41,5 @@ and you have shown the output. "Should work" is not done.
 - Work on a branch, never commit directly to `main`.
 - Claude writes the code; a separate agent reviews it before merge.
 - Don't push or open PRs unless asked.
+- Don't merge while any agent is still working on the PR.
+- A new request while a PR is open becomes a new issue, not a change to that PR.
