@@ -391,6 +391,11 @@ and must then pass `rise` consecutive probes.
 | Invalid config | Exit non-zero before listening, with an error naming the field | Nothing |
 | Listen port in use | Exit non-zero | Nothing |
 | Shutdown exceeds `shutdown_timeout` | `srv.Close()` forcibly closes the remaining connections; exit non-zero | Reset connection |
+| Request headers finish during the drain, on a connection accepted before the signal | Served through the proxy (§8) | The response, with `Connection: close`; then the connection closes |
+| Connection silent (no byte sent) at drain start, e.g. a browser preconnect | Closed at drain start; never holds the drain (§8) | Closed connection, no response |
+| Client's first bytes arrive just as the drain starts, before `net/http`'s blocked read has returned them | Counted as silent and closed; the request is not processed. The window is that read's wake-up latency. | Reset connection, no response |
+| Request sent on an idle keep-alive connection at drain start, including the race where the connection goes Idle -> Active just as lb closes it | Closed: a connection stays `StateIdle` until the next request's headers are complete, so lb can't tell. Known limitation; fixing it means replacing `net/http`'s connection handling. | Closed connection, no response. Clients that retry idempotent methods (GET, HEAD, OPTIONS, TRACE) or requests with an `Idempotency-Key` on a reused connection recover, as Go's `http.Transport` does; a plain POST is not retried. |
+| Connections in the kernel backlog that lb had not accepted when the drain starts | Reset when the listener closes (unchanged) | Reset connection |
 
 ### Known gaps: resource limits
 
@@ -431,15 +436,20 @@ sequenceDiagram
     M->>S: Run(ctx, listener, proxy handler, opts) (blocks)
     OS->>M: SIGINT / SIGTERM
     Note over M: signal goroutine cancels ctx and keeps catching:<br/>a second SIGINT/SIGTERM exits 130/143
-    S->>HS: Shutdown(WithTimeout(WithoutCancel(ctx), shutdown_timeout))
-    Note over HS: close listener, close idle conns,<br/>wait for active requests
-    alt drained in time
-        HS-->>S: nil
-    else timeout
-        HS-->>S: context.DeadlineExceeded
-        S->>HS: Close()
+    Note over S: 1. log "shutdown started",<br/>deadline = now + shutdown_timeout (WithoutCancel(ctx))
+    S->>HS: 2. draining = true (handler adds Connection: close),<br/>close listener, wait for Serve to return
+    Note over S: 3. no SetKeepAlivesEnabled(false), no Shutdown yet
+    S->>HS: 4. close Idle conns and New conns with no byte read
+    loop 5. every 5ms until no New/Active conn or deadline
+        Note over S,HS: partial-header requests finish and are served,<br/>conns reaching Idle are closed
     end
-    S-->>M: nil or error
+    S->>HS: 6. Shutdown(same deadline)
+    alt deadline not passed
+        S->>M: log "drained", nil
+    else deadline passed (in step 5 or by the time Shutdown returns)
+        S->>HS: Close()
+        S->>M: log "shutdown timed out, forcing close", error wrapping DeadlineExceeded
+    end
     M->>HC: cancel checkerCtx, wait for Run to return
     alt second SIGINT / SIGTERM before run returns
         OS->>M: signal
@@ -470,8 +480,44 @@ sequenceDiagram
 - Every timeout reaching `proxy`, `server` and `health` is mapped from the validated config, which
   guarantees each is > 0. Go reads a zero timeout as "no timeout", so no zero may reach them;
   `proxy.New` applies no defaults of its own.
-- Because v1 never hijacks connections (no upgrades, §5), `Shutdown` tracks and drains every
-  connection.
+- **Why not call `Shutdown` at once:** once `http.Server.Shutdown` has started, `net/http`'s
+  serve loop reads a request, sees it is shutting down and closes the connection without a
+  response. A client whose headers finish after the signal would get 0 bytes, so `server.Run`
+  drains in its own steps and calls `Shutdown` last.
+- **The 5 s trap:** `SetKeepAlivesEnabled(false)` and `Shutdown` both call `closeIdleConns()`,
+  which treats a `StateNew` connection older than 5 s as idle and closes it (Go issue 22682). With
+  `read_header` at 10 s, a client that began sending headers 5-10 s before the signal would be
+  reset. So lb never calls `SetKeepAlivesEnabled(false)`, and calls `Shutdown` only after its own
+  wait has ended.
+- **Tracking (from startup):** the listener is wrapped so every accepted connection records, in an
+  atomic flag, whether any byte has been read from it. `http.Server.ConnState` records each
+  connection's current state. A silent connection and a partial-header one are both `StateNew`; the
+  first-byte flag tells them apart. Connection age is never used.
+- **Handler wrapper:** once the drain has started, it sets `Connection: close` on every response
+  before calling the proxy handler, so `net/http` closes the connection after the response. It
+  replaces `SetKeepAlivesEnabled(false)`.
+- **Drain steps** on ctx cancel:
+  1. Log `shutdown started` and compute one deadline, now + `shutdown_timeout`. Every later step
+     uses it; nothing extends it. `drained elapsed` is measured from here.
+  2. Mark the drain started, close the listener and wait for `Serve` to return. After that, every
+     accepted connection has had its `StateNew` hook, so step 4 can't miss one. `Serve`'s error
+     after our own close is expected and not returned; a real `Accept` failure racing with it is
+     dropped, since lb is stopping anyway. A `Serve` error before cancel is returned as before.
+  3. Don't call `SetKeepAlivesEnabled(false)` or `Shutdown` yet (the 5 s trap).
+  4. Close every connection that is `StateIdle`, or `StateNew` with no byte read. A silent
+     connection, such as a browser preconnect, never holds the drain.
+  5. Poll every 5 ms until no connection is `StateNew` or `StateActive`, or the deadline passes. A
+     connection that reaches `StateIdle` meanwhile is closed from the `ConnState` hook. A
+     partial-header connection is waited for, so its request is served with `Connection: close`;
+     a stalled one holds the drain until `read_header` or the deadline, whichever comes first.
+  6. Call `Shutdown` with the same deadline. If the deadline has passed, during step 5 or by the
+     time `Shutdown` returns, log `shutdown timed out, forcing close`, call `Close()` and return an
+     error wrapping `context.DeadlineExceeded`, even if `Shutdown` returned nil: with an expired
+     context it may still have closed an old partial-header connection as idle. Otherwise log
+     `drained` and return nil. `drained` means every connection finished before the deadline.
+- Requests sent on an idle keep-alive connection at drain start are dropped, and so are bytes
+  racing with step 4; see §7. Because v1 never hijacks connections (no upgrades, §5), the tracker
+  sees every connection.
 - `http.Server` sets `ReadHeaderTimeout` (slow-header protection) and `IdleTimeout`. There is
   deliberately no overall `WriteTimeout`, because it would cut off long or streaming responses.
 - `server.Options` carries a `Logger` (nil means `slog.Default()`). `server.Run` logs "shutdown
@@ -495,7 +541,7 @@ Everything runs under `go test -race`. Nothing uses `time.Sleep` to wait for sta
 | `balancer` | Table tests for rotation order. N goroutines calling `Pick` concurrently produce an even distribution (±1). `done` is safe to call. |
 | `health` | **State machine** under `synctest.Test` with a fake `probe` func the test controls: startup pass leads to healthy, startup fail leads to unhealthy, then `rise` and `fall` transitions as fake time advances. `Run` returns after cancel. **Single HTTP probe** against `httptest`: 2xx passes; 5xx, 3xx (not followed), timeout and connection refused fail; the probe URL is joined correctly. **`Init` timing** under `synctest`, with a fake probe that blocks until its context is canceled: `Init` returns after exactly one probe timeout and leaves the backend unhealthy. |
 | `proxy` | The fake backend sends each received request to a channel. Assert XFF appended to an existing chain, XFH equals the original Host, the backend receives its own host as Host, and path and query pass through. Round-robin across two backends; `done` is called exactly once per request, including on panic. **Error classification** uses an injected dialer that returns a synthetic `*net.OpError{Op: "dial"}`: refused and dial timeout both map to 502, with no second backend contacted. One end-to-end test uses a real started-then-closed `httptest.Server` for "connection refused"; there is a rare chance another test grabs the same port. All unhealthy gives 503. The 504 backend blocks until `r.Context().Done()`, so `httptest.Server.Close` (which waits for handlers) doesn't hang. A canceled client gets nothing written. A 103 followed by a failure still produces a 502. **Upgrades:** a request with `Connection: Upgrade` and `Upgrade: websocket` reaches the backend without the `Upgrade` header and no connection is hijacked; a backend that answers 101 anyway produces a 502. |
-| `server` | A backend blocks on a channel. Start a request, cancel ctx, assert new connections are refused, unblock, assert the in-flight request got 200 and `Run` returned nil. A second case asserts a forced close and an error after `shutdown_timeout`. |
+| `server` | A backend blocks on a channel. Start a request, cancel ctx, assert new connections are refused, unblock, assert the in-flight request got 200 and `Run` returned nil. A second case asserts a forced close and an error after `shutdown_timeout`. **Late requests:** partial headers finished after cancel get a 200 with `Connection: close` and then EOF, also on a connection older than 5 s (about 7 s of deliberate delay) and through an `httputil.ReverseProxy` whose backend sends `Connection: keep-alive`. A silent connection and an idle keep-alive connection are closed and `Run` returns in under 1 s. A stalled partial connection plus a slow handler share one deadline: the error wraps `DeadlineExceeded` within 1.5 × `shutdown_timeout`. Tests synchronize through an unexported `hooks` field in `server.Options` (`onConnState`, `onFirstRead`, `onDrainReady`), set per `Run` call. Unlike `cmd/lb`'s package-level `runChecker`, it can't leak between tests, and `cmd/lb` can't set it. |
 | `cmd/lb` | `run` with a temp config listening on `127.0.0.1:0`; the test learns the real address through `onListening`. Assert the startup round finishes before the port accepts, and the checker stops after the server drains. The checker keeps probing during the drain, and `run` waits for it: a package-level test hook, `runChecker` (defaulting to `(*health.Checker).Run`), lets the test hold the checker goroutine open after `Run` returns and assert `run` has not returned. **Mapping:** every config field reaches its options struct, and every mapped `time.Duration` is > 0 for both a defaults-only and a full config. **Errors:** invalid config (naming the field), bad flags, port in use, shutdown timeout; none of them calls `onListening`. **End-to-end:** two healthy `httptest` backends get alternating 200s; all unhealthy gives 503. **Child process** (the test binary re-runs itself as `lb`, Unix only): invalid config exits 1, SIGINT and SIGTERM exit 0, and a second signal during a long drain exits 130/143 (SIGINT/SIGTERM) at once, in every order and also with SIGINT inherited as ignored (`/bin/sh -c "trap '' INT; exec …"`). **Signal goroutine:** a `watchSignals` test hook holds the goroutine open to assert that `run` waits for it, and a SIGTERM sent to the test process after `run` returns does not reach `run`'s channel. |
 | `cmd/demo-backend` | Answers 200 with its name on every path and logs the request; `run` returns nil and stops accepting after cancel. |
 
@@ -581,7 +627,7 @@ hijacks the client connection and pipes bytes both ways. Two things change:
 | Config defaults | Fill only absent keys; an explicit zero is validated and rejected | A written `0` usually means something (e.g. "no timeout"); replacing it with a default would hide the mistake. |
 | Duplicate backends | Rejected at load, compared on normalized `http://host:port` | `http://h` and `http://h:80` are one endpoint; listing both would double its traffic share. |
 | Retry policy | No retry in v1; every request goes to exactly one backend | Keeps v1 small. The reviewed design is kept in §10 for a later version. |
-| Connection upgrades | Not supported in v1: the `Upgrade` header is dropped, so backends see a plain request | Allowed by HTTP and harmless for clients that don't need the upgrade; ReverseProxy never hijacks, so no response-writer wrapper is needed and shutdown drains everything. The design is kept in §10. |
+| Connection upgrades | Not supported in v1: the `Upgrade` header is dropped, so backends see a plain request | Allowed by HTTP and harmless for clients that don't need the upgrade; ReverseProxy never hijacks, so no response-writer wrapper is needed and the shutdown tracker sees every connection. The design is kept in §10. |
 | Backend idle timeout | `timeouts.backend_idle`, default 4s, configurable | Must be below the shortest backend keep-alive so we always close idle connections first; 4s is below the common 5s defaults. |
 | Health model | `rise`/`fall` thresholds; a startup probe round sets the initial state | Damps flapping; never routes to a backend that hasn't passed a probe; restarts don't cause a 503 window. |
 | All backends unhealthy | 503, no fail-open | Don't route to backends we believe are down; a misconfigured health check is loud on the first deploy. |
@@ -603,3 +649,4 @@ hijacks the client connection and pipes bytes both ways. Two things change:
 | Signal during startup | `run` returns nil without listening | The operator asked to stop; that is not a failure. |
 | `runChecker` test hook | Package-level variable in `cmd/lb`, defaulting to `(*health.Checker).Run` | A goroutine-stack scan caught a missing wait for the checker in only 40–64% of runs; the hook makes the failure reliable. |
 | Second signal during drain | Keep catching SIGINT/SIGTERM for all of `run`; the second one logs and exits 130 (SIGINT) / 143 (SIGTERM) via `os.Exit` | `signal.Stop`/`Reset` restore the inherited disposition, so lb started with SIGINT ignored (a background job of a script) waited out `shutdown_timeout`. Rejected: re-raising with an exit fallback (two paths, fallback hard to test) and documenting the limit. Cost: a parent sees exit 130, not death by SIGINT. |
+| Late requests during drain | lb drains in its own steps (§8): it closes the listener, idle connections and silent connections (no byte read), waits for partial-header and active ones, sets `Connection: close` through a handler wrapper, and calls `Shutdown` last with the same deadline | `Shutdown` drops a request whose headers finish after it starts, and `SetKeepAlivesEnabled(false)`/`Shutdown` reset `StateNew` connections older than 5 s. Rejected: answering 503 (same machinery, refuses work lb could do); documenting only (keeps 0-byte responses); `net/http`'s 5 s rule or a grace period for silent connections (delays every drain); `SetKeepAlivesEnabled(false)` at drain start (ships a known case of this bug). Known limitation: a request on an idle keep-alive connection (§7). |
