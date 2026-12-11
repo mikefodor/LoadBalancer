@@ -83,6 +83,7 @@ func TestRunStopsSignalWatcher(t *testing.T) {
 	case <-time.After(waitTimeout):
 		t.Fatal("test SIGTERM was not delivered")
 	}
+	// Not a duplicate of the deferred Stop: it is the sync point. Stop takes the handlers lock that process() holds during delivery, so once it returns any send to run's channel has already happened; without it the check below could pass with signal.Stop(sigs) removed.
 	signal.Stop(mine)
 	if n := len(hook.sigs); n != 0 {
 		t.Fatalf("run's signal channel received %d signal(s) after run returned", n)

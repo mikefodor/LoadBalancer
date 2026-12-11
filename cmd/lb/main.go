@@ -67,9 +67,8 @@ func main() {
 // run loads the config named in args, starts the load balancer and blocks
 // until ctx is canceled or SIGINT/SIGTERM arrives, then drains. A second
 // SIGINT or SIGTERM exits the process with 130 or 143 (ARCHITECTURE.md §8).
-// onListening,
-// if non-nil, receives the listener's address once it accepts connections;
-// tests use it to learn the port chosen for "127.0.0.1:0".
+// onListening, if non-nil, receives the listener's address once it accepts
+// connections; tests use it to learn the port chosen for "127.0.0.1:0".
 func run(ctx context.Context, args []string, onListening func(net.Addr)) error {
 	// One registration for the whole of run, made before anything can receive
 	// a signal, so no second signal is dropped. signal.Stop would restore the
