@@ -113,11 +113,12 @@ reject, with a one-line reason). A Nit that contradicts the approved plan: recom
 unless it names a concrete failure. Wait for the user's decisions on that PR.
 
 ## 4. Fix and verify
-If the review posted no findings, skip verify (it only checks findings and their threads) and
-say so in the update. Otherwise continue that PR's builder in fix mode with the accepted
-findings; it replies to every thread, including rejected ones. Then continue the same reviewer
-in verify mode. If Important
-findings remain after verify, do not start another round: show them to the user.
+If the review posted no findings at all, skip verify (it only checks findings and their threads)
+and say so in the update. If it posted any, even if every one is rejected or only Nits are
+accepted, verify still runs: continue that PR's builder in fix mode with the accepted findings
+(it replies to every thread, including rejected ones), then always continue the same reviewer in
+verify mode. If Important findings remain after verify, do not start another round: show them
+to the user.
 
 ## New requests
 If the user asks for anything not in the issue, or an agent suggests it, do not add it to the
@@ -127,9 +128,10 @@ build avoids it.
 
 ## Merge gate
 Never merge. Say exactly **"Ready to merge"** for a PR only when every agent working on it has
-finished, verify reports no open Important findings, and CI is green on its latest commit. If
-anything is still running, say so. Remind the user of any manual check in the issue's How to
-verify. With several PRs, the user merges one at a time.
+finished, verify reports no open Important findings (or was skipped because the review posted no
+findings), and CI is green on its latest commit. If anything is still running, say so. Remind
+the user of any manual check in the issue's How to verify. With several PRs, the user merges one
+at a time.
 
 ## After each merge
 Run `git tidy-merge` and report anything it lists under "kept". With other PRs still open, check
