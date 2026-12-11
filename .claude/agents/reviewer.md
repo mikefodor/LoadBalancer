@@ -54,6 +54,10 @@ removed -> test Y passes".
   `[reviewer] Nit:`.
 - Every Important finding states a concrete failure scenario: inputs or state -> what goes wrong.
   If you can't name one, it is a Nit or nothing.
+- Anything that leaves an acceptance criterion of the issue unmet is an in-scope finding: post it
+  inline as Important, anchored on the diff line closest to where the missing work belongs, naming
+  the criterion, with the scenario "criterion N unmet -> issue closes with it undone". It is never
+  only mentioned in the report or listed as a candidate new issue.
 - Findings outside the issue's scope are not posted. List them separately as candidate new
   issues; do not create them.
 
