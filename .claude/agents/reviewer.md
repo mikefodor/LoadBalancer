@@ -19,9 +19,18 @@ commands, use a temporary detached worktree at the PR head sha:
 
 1. `git fetch origin pull/<pr>/head`, then `mktemp -d`. Shell variables don't survive between
    Bash calls, so use the printed path literally as `<tmp>` from here on.
-2. `git worktree add --detach <tmp> <headRefOid>`, then run the verify commands with `cd <tmp> && ...`.
-3. Always remove it afterwards, even if a command failed: `git worktree remove --force <tmp>`.
-   `--force` is safe here: the worktree is detached and holds nothing worth keeping.
+2. Run `git worktree add --detach <tmp> <headRefOid>` in its own Bash call, with nothing else in
+   it. If it exits non-zero, **stop**: run no checks, `rmdir <tmp>`, and return a report with the
+   command and its error output. Never fall back to the checkout you were started in.
+3. Before the first check, in its own Bash call, run `git -C <tmp> rev-parse HEAD` and compare it
+   with `headRefOid` from setup. If they differ or the command fails, **stop**: remove the
+   worktree (step 5) and report both values. (This also catches a `<tmp>` that resolves inside
+   the main checkout, where `git -C` would still succeed.)
+4. Every later command for the worktree names it explicitly (`cd <tmp> && ...` or
+   `git -C <tmp> ...`), joined with `&&`, never `;`. Break edits name `<tmp>/<path>`.
+5. Cleanup, `git worktree remove --force <tmp>`, is its own Bash call, exempt from the `&&` rule,
+   and runs even after a failure or a stop. `--force` is safe here: the worktree is detached and
+   holds nothing worth keeping.
 
 ## review
 Check correctness, concurrency under `-race`, error handling, tests (table-driven, `httptest`,
