@@ -420,6 +420,7 @@ sequenceDiagram
     participant S as server.Run
     participant HS as http.Server
 
+    M->>M: signal.Notify(SIGINT, SIGTERM); go signal goroutine
     M->>HC: Init(ctx): startup probe round
     alt ctx canceled during Init
         M->>OS: return nil without listening (exit 0)
@@ -429,7 +430,7 @@ sequenceDiagram
     M->>HC: go Run(checkerCtx), checkerCtx = WithCancel(WithoutCancel(ctx))
     M->>S: Run(ctx, listener, proxy handler, opts) (blocks)
     OS->>M: SIGINT / SIGTERM
-    Note over M: ctx canceled; context.AfterFunc calls stop(),<br/>so a second signal kills immediately
+    Note over M: signal goroutine cancels ctx and keeps catching:<br/>a second SIGINT/SIGTERM exits 130/143
     S->>HS: Shutdown(WithTimeout(WithoutCancel(ctx), shutdown_timeout))
     Note over HS: close listener, close idle conns,<br/>wait for active requests
     alt drained in time
@@ -440,12 +441,25 @@ sequenceDiagram
     end
     S-->>M: nil or error
     M->>HC: cancel checkerCtx, wait for Run to return
+    alt second SIGINT / SIGTERM before run returns
+        OS->>M: signal
+        M->>OS: log "second signal, exiting"; os.Exit(130 / 143)
+    end
+    M->>M: signal.Stop; stop the signal goroutine and wait for it
     M->>OS: exit 0 or 1
 ```
 
-- The signal context comes from `signal.NotifyContext`. `context.AfterFunc(ctx, stop)` calls its
-  `stop()` as soon as the context is canceled, which restores default signal handling, so a second
-  Ctrl-C exits immediately instead of waiting out the drain.
+- One `signal.Notify` registration covers all of `run`. The first SIGINT or SIGTERM cancels ctx;
+  the next one (either, in any order) logs `second signal, exiting` and exits 130 (SIGINT) or 143
+  (SIGTERM) at once, without waiting for the drain. A cancel by the caller is not a signal. There
+  is no gap in which a second signal is dropped, because the registration is never undone while
+  `run` works. `signal.Stop` and `signal.Reset` are not enough: they restore the inherited
+  disposition, which is "ignore" for SIGINT in a background job of a non-interactive shell, and
+  `signal.Ignored` then reports false; `os/signal` cannot force the default. 130/143 match 128+n,
+  but a parent that checks `WIFSIGNALED` sees a normal exit. `os.Exit` skips deferred cleanup,
+  which is intended for a forced stop.
+- On every return path `run` calls `signal.Stop`, stops the signal goroutine and waits for it, so
+  nothing that can call `os.Exit` or receive a signal outlives `run`.
 - A signal during the startup round makes `Checker.Init` return early; `run` then returns nil
   without opening the listener.
 - The shutdown deadline is derived from `context.WithoutCancel(ctx)`. Deriving it from the
@@ -482,7 +496,7 @@ Everything runs under `go test -race`. Nothing uses `time.Sleep` to wait for sta
 | `health` | **State machine** under `synctest.Test` with a fake `probe` func the test controls: startup pass leads to healthy, startup fail leads to unhealthy, then `rise` and `fall` transitions as fake time advances. `Run` returns after cancel. **Single HTTP probe** against `httptest`: 2xx passes; 5xx, 3xx (not followed), timeout and connection refused fail; the probe URL is joined correctly. **`Init` timing** under `synctest`, with a fake probe that blocks until its context is canceled: `Init` returns after exactly one probe timeout and leaves the backend unhealthy. |
 | `proxy` | The fake backend sends each received request to a channel. Assert XFF appended to an existing chain, XFH equals the original Host, the backend receives its own host as Host, and path and query pass through. Round-robin across two backends; `done` is called exactly once per request, including on panic. **Error classification** uses an injected dialer that returns a synthetic `*net.OpError{Op: "dial"}`: refused and dial timeout both map to 502, with no second backend contacted. One end-to-end test uses a real started-then-closed `httptest.Server` for "connection refused"; there is a rare chance another test grabs the same port. All unhealthy gives 503. The 504 backend blocks until `r.Context().Done()`, so `httptest.Server.Close` (which waits for handlers) doesn't hang. A canceled client gets nothing written. A 103 followed by a failure still produces a 502. **Upgrades:** a request with `Connection: Upgrade` and `Upgrade: websocket` reaches the backend without the `Upgrade` header and no connection is hijacked; a backend that answers 101 anyway produces a 502. |
 | `server` | A backend blocks on a channel. Start a request, cancel ctx, assert new connections are refused, unblock, assert the in-flight request got 200 and `Run` returned nil. A second case asserts a forced close and an error after `shutdown_timeout`. |
-| `cmd/lb` | `run` with a temp config listening on `127.0.0.1:0`; the test learns the real address through `onListening`. Assert the startup round finishes before the port accepts, and the checker stops after the server drains. The checker keeps probing during the drain, and `run` waits for it: a package-level test hook, `runChecker` (defaulting to `(*health.Checker).Run`), lets the test hold the checker goroutine open after `Run` returns and assert `run` has not returned. **Mapping:** every config field reaches its options struct, and every mapped `time.Duration` is > 0 for both a defaults-only and a full config. **Errors:** invalid config (naming the field), bad flags, port in use, shutdown timeout; none of them calls `onListening`. **End-to-end:** two healthy `httptest` backends get alternating 200s; all unhealthy gives 503. **Child process** (the test binary re-runs itself as `lb`, Unix only): invalid config exits 1, SIGTERM exits 0, and repeated SIGINT during a long drain kills the process by signal. |
+| `cmd/lb` | `run` with a temp config listening on `127.0.0.1:0`; the test learns the real address through `onListening`. Assert the startup round finishes before the port accepts, and the checker stops after the server drains. The checker keeps probing during the drain, and `run` waits for it: a package-level test hook, `runChecker` (defaulting to `(*health.Checker).Run`), lets the test hold the checker goroutine open after `Run` returns and assert `run` has not returned. **Mapping:** every config field reaches its options struct, and every mapped `time.Duration` is > 0 for both a defaults-only and a full config. **Errors:** invalid config (naming the field), bad flags, port in use, shutdown timeout; none of them calls `onListening`. **End-to-end:** two healthy `httptest` backends get alternating 200s; all unhealthy gives 503. **Child process** (the test binary re-runs itself as `lb`, Unix only): invalid config exits 1, SIGINT and SIGTERM exit 0, and a second signal during a long drain exits 130/143 (SIGINT/SIGTERM) at once, in every order and also with SIGINT inherited as ignored (`/bin/sh -c "trap '' INT; exec …"`). **Signal goroutine:** a `watchSignals` test hook holds the goroutine open to assert that `run` waits for it, and a SIGTERM sent to the test process after `run` returns does not reach `run`'s channel. |
 | `cmd/demo-backend` | Answers 200 with its name on every path and logs the request; `run` returns nil and stops accepting after cancel. |
 
 **Smoke test** (`scripts/smoke.sh check`, [docs/smoke-test.md](docs/smoke-test.md)): builds `lb` and `cmd/demo-backend`, runs them on real ports and checks round-robin, failover after a backend stops, 503 with all backends down, and a clean SIGINT shutdown. It complements the Go tests, which use `httptest`, and is run by hand, not in CI.
@@ -588,3 +602,4 @@ hijacks the client connection and pipes bytes both ways. Two things change:
 | Command line and logging | Required `-config <path>`; `-h` exits 0; slog text handler to stderr at info level, passed explicitly | Standard library only; explicit loggers keep components testable and avoid global state. |
 | Signal during startup | `run` returns nil without listening | The operator asked to stop; that is not a failure. |
 | `runChecker` test hook | Package-level variable in `cmd/lb`, defaulting to `(*health.Checker).Run` | A goroutine-stack scan caught a missing wait for the checker in only 40–64% of runs; the hook makes the failure reliable. |
+| Second signal during drain | Keep catching SIGINT/SIGTERM for all of `run`; the second one logs and exits 130 (SIGINT) / 143 (SIGTERM) via `os.Exit` | `signal.Stop`/`Reset` restore the inherited disposition, so lb started with SIGINT ignored (a background job of a script) waited out `shutdown_timeout`. Rejected: re-raising with an exit fallback (two paths, fallback hard to test) and documenting the limit. Cost: a parent sees exit 130, not death by SIGINT. |
