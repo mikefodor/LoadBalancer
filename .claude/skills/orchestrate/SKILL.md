@@ -20,24 +20,14 @@ which mode to run in; the modes are defined in its file in `.claude/agents/`.
 | unblocker | `issue-unblocker` | (single job) | from its file | no |
 
 "Planner" and "builder" below are two separate `implementer` agents: one plans, a new one
-builds. Never change any model except the two overrides above. At plan approval, or together
-with the skip decision when the planner is skipped, the user may name a different builder model
-(Opus suits concurrency-heavy or integration work).
+builds. Never change any model except the two overrides above. At plan approval, the user may
+name a different builder model (Opus suits concurrency-heavy or integration work).
 
 ## Before starting
 - Each issue must be labeled `status:ready`, and the checkout must be clean on an up-to-date
   `main`. If not, stop and say why.
 - If you cannot override a model or use worktree isolation, stop and tell the user before
   starting anything.
-
-## Small changes
-Offer to skip the planner only when the issue's Scope names exactly one file and its Acceptance
-criteria describe no runtime behavior (a doc, a skill or agent file, a config). Otherwise run the
-planner and ask nothing. Offer it as a numbered decision, together with the choice of builder
-model. The planner runs unless the user says an explicit yes. On yes, post a comment on the
-issue, `[plan] Skipped: <one-line reason>, approved by the user`, and have the builder build
-from the issue's Acceptance criteria and How to verify. Review, fix, verify and the merge gate
-are unchanged.
 
 ## Asking the user for decisions
 - Number every item with its issue: `#<issue>-1`, `#<issue>-2`, ...
@@ -47,19 +37,22 @@ are unchanged.
   issue it is about, ask. Do not guess.
 
 ## 1. Plan
-Start one planner (`implementer`, plan mode) per issue, with no worktree (plan mode changes
-nothing, and an unchanged worktree is deleted as soon as the agent finishes). Tell it to:
+Every issue gets a planner. Start one planner (`implementer`, plan mode) per issue, with no
+worktree (plan mode changes nothing, and an unchanged worktree is deleted as soon as the agent
+finishes). Tell it to:
 - mark every fact the plan depends on as **verified** (show the command it ran and its output)
   or **assumed**;
 - say for each new test how it will be shown to fail with its behavior removed; for something
   that can't have a Go test (a script, a manual check), say how the bug can be seen before the
-  fix and not after it.
+  fix and not after it;
+- return a brief plan for a small change (Scope names one file and the Acceptance criteria
+  describe no runtime behavior: a doc, a skill or agent file, a config).
 
 Show the plan and wait for the answers to its numbered items. Answers to numbered items
 (`#N-1`, ...) are not approval. After them, ask "Approve the plan?" in so many words, and post
 the plan as a comment on the issue, starting with `[plan] Approved:`, only after an explicit yes.
 If the reply is ambiguous, ask again. Approval is per issue. Keep each planner available: it
-owns its plan.
+owns its plan and answers for it in Review.
 
 If a decision at plan approval (or later) changes the issue's Scope or Acceptance criteria,
 draft the issue edit right away and show it. Post it only after the user's yes, with a Notes
@@ -80,9 +73,8 @@ no reviewer gives a second run). Show a table: criterion | met? | evidence.
 
 ## 2. Build
 Start a builder per issue: a NEW `implementer` in build mode, with worktree isolation,
-following the approved plan comment (or the issue itself, if the planner was skipped). Tell it:
-- first test every fact the plan marks as assumed, and stop and report if one is false (only
-  when there is a plan; with a skipped planner, it builds from the issue);
+following the approved plan comment. Tell it:
+- first test every fact the plan marks as assumed, and stop and report if one is false;
 - if something still fails or is unreliable after 3 attempts, stop and report;
 - if the plan does not fit, stop and report; anything beyond the plan goes in the PR description
   as a candidate new issue, not into the code;
@@ -93,8 +85,6 @@ With several issues, run the builds at the same time. Give a one-line update whe
 and CI is green.
 
 ## When the builder stops or disagrees
-With a skipped planner, send the builder's report straight to the user.
-
 1. Send its report to the same planner (resume it so it keeps its context; if you can't, start
    a new planner and give it the approved plan comment and the report). Ask: keep the plan, or
    change it and how, with a one-line reason.
@@ -107,10 +97,25 @@ With a skipped planner, send the builder's report straight to the user.
 5. Post any change to the plan as a comment on the issue, starting with `[plan] Amended:`.
 
 ## 3. Review
-When a PR is green, start a `reviewer` on it in review mode; don't wait for other PRs. Show its
-findings as a table: number, severity, one-line summary, and your recommendation (accept or
-reject, with a one-line reason). A Nit that contradicts the approved plan: recommend rejecting it
-unless it names a concrete failure. Wait for the user's decisions on that PR.
+When a PR is green, start a `reviewer` on it in review mode; don't wait for other PRs.
+
+Before you show the findings, ask the owner about each finding that touches a choice made on
+purpose. A decision in the approved plan belongs to the planner: resume the same planner (if you
+can't, start a new one and give it the approved plan comment). A choice the builder made itself
+belongs to the builder: resume that PR's builder. Send the owner the finding and ask whether the
+choice was intended and why, in one line; tell it to answer only and change nothing. Don't ask
+about findings that are plainly unintended (a typo, a contradiction the change itself created, a
+missing test).
+
+Show the findings as a table: number, severity, one-line summary, owner's reason, and your
+recommendation (accept or reject, with a one-line reason). In the owner's reason column, give
+the owner's answer and who gave it (planner or builder), or `not asked: <why>` (for example
+`not asked: typo`).
+
+A Nit that goes against a choice its owner says was intended: recommend rejecting it unless it
+names a concrete failure. The rule rests on the owner's stated reason, not only on the plan
+text: if the owner says the choice was not intended, judge the Nit on its merits. Wait for the
+user's decisions on that PR.
 
 ## 4. Fix and verify
 If the review posted no findings at all, skip verify (it only checks findings and their threads)
@@ -144,5 +149,5 @@ At each step, give a one- or two-line update naming the issue. At the end, give 
 issue: agent and model per step, time, tokens and tool uses (token counts of resumed agents are
 running totals; include the `issue-unblocker` row, and write "not reported" for any number the
 Agent result doesn't give), CI failures, findings by severity, accepted and rejected findings,
-plan changes, and moments that needed the user. Show a "nothing to do" close or a skipped planner
-as the outcome for that step. Then list anything that went wrong.
+plan changes, and moments that needed the user. Show a "nothing to do" close as the outcome for
+that step. Then list anything that went wrong.
