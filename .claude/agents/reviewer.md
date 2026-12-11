@@ -19,8 +19,9 @@ commands, use a temporary detached worktree at the PR head sha:
 
 1. `git fetch origin pull/<pr>/head`, then `mktemp -d`. Shell variables don't survive between
    Bash calls, so use the printed path literally as `<tmp>` from here on.
-2. Run `git worktree add --detach <tmp> <headRefOid>` in its own Bash call, with nothing else in
-   it. If it exits non-zero, **stop**: run no checks, `rmdir <tmp>`, and return a report with the
+2. Only after step 1 has returned (never in parallel with it, never with a guessed path), run
+   `git worktree add --detach <tmp> <headRefOid>` with the path step 1 printed, in its own Bash
+   call with nothing else in it. If it exits non-zero, **stop**: run no checks, `rmdir <tmp>`, and return a report with the
    command and its error output. Never fall back to the checkout you were started in.
 3. Before the first check, in its own Bash call, run `git -C <tmp> rev-parse HEAD` and compare it
    with `headRefOid` from setup. If they differ or the command fails, **stop**: remove the
