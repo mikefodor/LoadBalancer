@@ -46,19 +46,22 @@ Build exactly the approved plan, following the rules above.
 Return: PR number, a table (criterion | met? | evidence), and a summary of the verify output.
 
 ## fix
-You are given the PR number and which review findings are accepted.
+You are given the PR number and either the accepted review findings or a request to merge
+`origin/main`. A run given no findings is a merge-only run.
 1. Read the review threads: `gh api repos/{owner}/{repo}/pulls/<pr>/comments`.
 2. Apply only the accepted findings or, when asked, merge `origin/main` into the branch (no
    rebase or force-push) and get CI green. Add new commits; don't amend or rebase pushed commits.
-3. Show that each new or changed behavior test can fail, as in build step 3, and record the
-   failure it gave as evidence.
+3. Show that each behavior test added or changed for the findings given in this run can fail, as
+   in build step 3, and record the failure it gave as evidence. A merge-only run has none.
 4. Rerun the verify commands, push, and `gh pr checks <pr> --watch` (fix failures as in build).
-5. Reply on every review thread, accepted or not:
+5. Reply on the thread of every finding given in this run, accepted or not:
    `gh api repos/{owner}/{repo}/pulls/<pr>/comments/<comment-id>/replies -f body='...'`
    with `[author] Fixed in <short sha>` or `[author] Not changing: <reason>`.
+   A merge-only run posts no thread replies: those threads were already answered.
 
 Return: what changed per finding, the short sha(s), the can-fail evidence per behavior test, and
-the verify and CI results.
+the verify and CI results. For a merge-only run, return instead the merge commit's short sha, each
+conflicted file with one line on how it was resolved, and the verify and CI results.
 
 ## answer
 You are given a PR number and a question about why a choice in it was made. Answer in one or two
