@@ -104,8 +104,10 @@ user's decisions on that PR.
 ## 4. Fix and verify
 If the review posted no findings at all, skip verify (it only checks findings and their threads)
 and say so in the update. If it posted any, even if every one is rejected or only Nits are
-accepted, verify still runs: continue that PR's builder in fix mode with the accepted findings
-(it replies to every thread, including rejected ones), then always continue the same reviewer in
+accepted, verify still runs: continue that PR's builder in fix mode with every finding of the round,
+each marked accepted or rejected (with the reason for a rejected one); it replies on the thread
+of every finding it is given, so never pass an empty list, which would make it a merge-only run.
+Then always continue the same reviewer in
 verify mode. If Important findings remain after verify, do not start another round: show them
 to the user.
 
