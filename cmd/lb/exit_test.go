@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -40,7 +41,19 @@ type child struct {
 
 func startChild(t *testing.T, args ...string) *child {
 	t.Helper()
-	cmd := exec.Command(os.Args[0])
+	return startCmd(t, exec.Command(os.Args[0]), args)
+}
+
+// startChildSIGINTIgnored starts the child with SIGINT ignored, as a
+// background job of a non-interactive shell would. sh ignores INT with the trap builtin,
+// then execs the test binary, which inherits the ignored disposition.
+func startChildSIGINTIgnored(t *testing.T, args ...string) *child {
+	t.Helper()
+	return startCmd(t, exec.Command("/bin/sh", "-c", `trap '' INT; exec "$0"`, os.Args[0]), args)
+}
+
+func startCmd(t *testing.T, cmd *exec.Cmd, args []string) *child {
+	t.Helper()
 	cmd.Env = append(os.Environ(), childEnv+"="+strings.Join(args, "\n"))
 	pipe, err := cmd.StderrPipe()
 	if err != nil {
@@ -150,43 +163,72 @@ func TestMainExitCodes(t *testing.T) {
 	}
 }
 
-func TestSecondSignalKills(t *testing.T) {
+// describe prints a wait status as exited/code/signaled, not a raw int.
+func describe(ws syscall.WaitStatus) string {
+	return fmt.Sprintf("exited=%v code=%d signaled=%v signal=%v", ws.Exited(), ws.ExitStatus(), ws.Signaled(), ws.Signal())
+}
+
+func TestSecondSignalExits(t *testing.T) {
 	t.Parallel()
-	be, inFlight, _, _ := slowBackend(t)
-	cfg := baseConfig(be.URL)
-	cfg["shutdown_timeout"] = "1m"
-	c := startChild(t, "-config", writeConfig(t, cfg))
-	addr := c.waitAddr(t)
-
-	// Held in flight, so after the first signal the drain would take 1m.
-	waitInFlight(t, inFlight, startSlowGet(addr))
-
-	// The first SIGINT must start a graceful drain, not kill the process.
-	if err := c.cmd.Process.Signal(os.Interrupt); err != nil {
-		t.Fatal(err)
+	names := map[os.Signal]string{syscall.SIGINT: "SIGINT", syscall.SIGTERM: "SIGTERM"}
+	type tc struct {
+		name          string
+		first, second syscall.Signal
 	}
-	c.waitDrain(t)
-
-	// Keep sending SIGINT: one sent after run's stop() must kill the process
-	// instead of being caught. Repeating covers the short gap between the
-	// drain starting and stop() restoring default handling.
-	tick := time.NewTicker(20 * time.Millisecond)
-	defer tick.Stop()
-	deadline := time.After(waitTimeout)
-	for done := false; !done; {
-		if err := c.cmd.Process.Signal(os.Interrupt); err != nil && !errors.Is(err, os.ErrProcessDone) {
-			t.Fatal(err)
-		}
-		select {
-		case <-c.stderr:
-			done = true
-		case <-tick.C:
-		case <-deadline:
-			t.Fatal("child still running after repeated SIGINT; a second signal must kill it")
-		}
+	groups := []struct {
+		name  string
+		start func(*testing.T, ...string) *child
+		cases []tc
+	}{
+		{"default", startChild, []tc{
+			{"INT_INT", syscall.SIGINT, syscall.SIGINT},
+			{"INT_TERM", syscall.SIGINT, syscall.SIGTERM},
+			{"TERM_INT", syscall.SIGTERM, syscall.SIGINT},
+			{"TERM_TERM", syscall.SIGTERM, syscall.SIGTERM},
+		}},
+		{"sigint_ignored", startChildSIGINTIgnored, []tc{
+			{"INT_INT", syscall.SIGINT, syscall.SIGINT},
+			{"INT_TERM", syscall.SIGINT, syscall.SIGTERM},
+		}},
 	}
-	ws := c.wait(t)
-	if !ws.Signaled() || ws.Signal() != syscall.SIGINT {
-		t.Fatalf("status %v, want killed by SIGINT\n%s", ws, c.logTail)
+	for _, g := range groups {
+		t.Run(g.name, func(t *testing.T) {
+			t.Parallel()
+			for _, c := range g.cases {
+				t.Run(c.name, func(t *testing.T) {
+					t.Parallel()
+					be, inFlight, _, _ := slowBackend(t)
+					cfg := baseConfig(be.URL)
+					cfg["shutdown_timeout"] = "1m"
+					ch := g.start(t, "-config", writeConfig(t, cfg))
+					addr := ch.waitAddr(t)
+
+					// Held in flight, so after the first signal the drain would take 1m.
+					waitInFlight(t, inFlight, startSlowGet(addr))
+
+					if err := ch.cmd.Process.Signal(c.first); err != nil {
+						t.Fatal(err)
+					}
+					ch.waitDrain(t)
+					// Exactly one second signal.
+					if err := ch.cmd.Process.Signal(c.second); err != nil {
+						t.Fatal(err)
+					}
+
+					want := 130
+					if c.second == syscall.SIGTERM {
+						want = 143
+					}
+					ws := ch.wait(t)
+					if !ws.Exited() || ws.ExitStatus() != want {
+						t.Fatalf("status %s, want exited with %d\n%s", describe(ws), want, ch.logTail)
+					}
+					line := `level=WARN msg="second signal, exiting" signal=` + names[c.second]
+					if !strings.Contains(ch.logTail.String(), line) {
+						t.Fatalf("log lacks %q:\n%s", line, ch.logTail)
+					}
+				})
+			}
+		})
 	}
 }

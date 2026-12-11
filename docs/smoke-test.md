@@ -32,9 +32,11 @@ Try:     curl -si http://127.0.0.1:8080/
 process to watch failover in the lb log (`backend is unhealthy`). Ctrl-C stops everything. The script
 waits for lb to finish draining (up to `WAIT_SECS`); lb's `shutdown started` and `drained` lines
 show once, in the live log, followed by `lb exited with 0`. Then it stops the backends. It still
-exits 130 after Ctrl-C (143 after SIGTERM), whatever lb's own exit code was. A second Ctrl-C (or a
-SIGTERM) while it waits makes the script kill lb with SIGKILL at once, then finish its cleanup;
-lb's own handling cannot do this, because a second SIGINT does not stop it.
+exits 130 after Ctrl-C (143 after SIGTERM), whatever lb's own exit code was. A second Ctrl-C while
+it waits reaches lb too, because lb is in the terminal's process group: lb logs `second signal,
+exiting` and usually exits 130 on its own (`lb exited with 130`). The script's SIGKILL stays as
+the backstop: a second Ctrl-C (or a SIGTERM) to the script kills lb with SIGKILL at once if it is
+still running (`lb exited with 137`), then the script finishes its cleanup.
 
 ## `scripts/smoke.sh check`
 

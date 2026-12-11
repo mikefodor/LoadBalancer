@@ -7,7 +7,7 @@
 #
 # Needs only go and curl. Ports: LB_PORT (8080), B1_PORT (9001), B2_PORT (9002).
 # Needs bash 5.3 or newer: older bash does not run a second INT trap during
-# cleanup, so a second Ctrl-C could not kill lb.
+# cleanup, so a second Ctrl-C could not trigger the SIGKILL backstop for lb.
 
 # Checked before anything starts, with syntax that older bash also parses.
 if [ "${BASH_VERSINFO[0]}" -lt 5 ] || { [ "${BASH_VERSINFO[0]}" -eq 5 ] && [ "${BASH_VERSINFO[1]}" -lt 3 ]; }; then
@@ -34,11 +34,12 @@ MODE=""
 
 # cleanup runs on every exit. lb goes first: Ctrl-C already sent it SIGINT, and
 # killing it now would cut its drain short, so we wait for the drain (up to
-# WAIT_SECS). A second Ctrl-C or SIGTERM to this script during that wait sends
-# lb SIGKILL at once; lb cannot be stopped by a second SIGINT itself, because
-# background children of this script start with SIGINT ignored and lb restores
-# that after the first signal. Then the other processes are stopped, each wait
-# bounded by WAIT_SECS so a process that ignores TERM cannot hang the exit.
+# WAIT_SECS). A second Ctrl-C during that wait also reaches lb, which then
+# exits 130 on its own: lb keeps catching SIGINT even though background
+# children of this script start with SIGINT ignored. As a backstop, a second
+# Ctrl-C or SIGTERM to this script sends lb SIGKILL if it is still running.
+# Then the other processes are stopped, each wait bounded by WAIT_SECS so a
+# process that ignores TERM cannot hang the exit.
 FORCE=0
 forced_or_dead() { [ "$FORCE" = 1 ] || ! alive "$1"; }
 cleanup() {
