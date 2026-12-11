@@ -37,7 +37,7 @@ they decide. This skill runs in the main session because a subagent cannot ask t
   (not bare `--comments`: off a terminal it drops the body).
 - The `ARCHITECTURE.md` sections and the code the issue touches.
 - Linked PRs and review threads: `#N` mentions, `closedByPullRequestsReferences`,
-  `gh pr view P --comments`, `gh api repos/{owner}/{repo}/pulls/P/comments`.
+  `gh pr view P --json title,body,comments,reviews`, `gh api repos/{owner}/{repo}/pulls/P/comments`.
 
 ## 2. Facts
 Restate the problem as behavior: what a user or operator sees today, and what they should see.
