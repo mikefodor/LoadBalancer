@@ -26,6 +26,7 @@ and you have shown the output. "Should work" is not done.
 - Use Conventional Commits: `type(optional-scope)!: description`.
 - Allowed types: feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert.
 - Subject line in the imperative mood ("add", not "added") and under 72 characters.
+- PR titles are at most 65 characters: squash-merge appends ` (#NN)` and the resulting subject on main must stay within 71 (the hook's `max_len`).
 - The `.githooks/commit-msg` hook enforces the format.
 
 ## Tasks
