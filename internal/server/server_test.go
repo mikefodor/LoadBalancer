@@ -533,3 +533,66 @@ func TestRunSharedDeadline(t *testing.T) {
 	}
 	recv(t, reqDone, "in-flight client to fail after forced close")
 }
+
+// TestRunClosesConnGoingIdleDuringDrain guards the ConnState hook's close: a
+// keep-alive request in flight at cancel finishes while a stalled
+// partial-header connection still holds the drain. Its connection must close
+// then, not stay open for new requests until the drain ends.
+func TestRunClosesConnGoingIdleDuringDrain(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	t.Cleanup(func() { once.Do(func() { close(release) }) })
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		io.WriteString(w, "ok")
+	})
+
+	rec := newRecorder()
+	addr, cancel, runErr := startRun(t, h, Options{
+		ReadHeaderTimeout: 20 * time.Second, IdleTimeout: 30 * time.Second,
+		ShutdownTimeout: 5 * time.Second, hooks: rec.hooks(),
+	})
+
+	stalled := dial(t, addr)
+	write(t, stalled, partialHeaders)
+	recv(t, rec.firstRead, "server to read the stalled partial headers")
+
+	keepAlive := dial(t, addr)
+	write(t, keepAlive, partialHeaders+"\r\n")
+	recv(t, started, "slow handler to start")
+
+	cancel()
+	recv(t, rec.drainReady, "drain step 4")
+	once.Do(func() { close(release) })
+
+	br := bufio.NewReader(keepAlive)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Close {
+		t.Fatalf("status = %d, Close = %v; want 200 without Connection: close (started before the drain)", resp.StatusCode, resp.Close)
+	}
+
+	if err := keepAlive.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := br.Read(make([]byte, 1)); n != 0 || (err != io.EOF && !errors.Is(err, syscall.ECONNRESET)) {
+		t.Fatalf("keep-alive conn after response: read n=%d err=%v, want closed (EOF or reset) within 1s", n, err)
+	}
+	select {
+	case err := <-runErr:
+		t.Fatalf("Run returned (%v) before the stalled connection ended; the test proves nothing", err)
+	default:
+	}
+
+	// Release the drain: the stalled client gives up.
+	stalled.Close()
+	if err := waitRun(t, runErr); err != nil {
+		t.Fatalf("Run = %v, want nil", err)
+	}
+}
