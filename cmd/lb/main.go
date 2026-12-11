@@ -29,6 +29,33 @@ import (
 // scheduler-dependent to catch a missing wait reliably).
 var runChecker = (*health.Checker).Run
 
+// watchSignals reads sigs for the whole of run: the first signal cancels the
+// run context, any later one logs and exits 130 (SIGINT) or 143 (SIGTERM). It
+// returns when quit is closed. It is a variable only as a test hook:
+// TestRunStopsSignalWatcher wraps it to prove that run stops signal delivery
+// and waits for the goroutine.
+var watchSignals = func(sigs <-chan os.Signal, quit <-chan struct{}, cancel context.CancelFunc, log *slog.Logger) {
+	caught := false
+	for {
+		select {
+		case <-quit:
+			return
+		case sig := <-sigs:
+			if !caught {
+				caught = true
+				cancel()
+				continue
+			}
+			name, code := "SIGTERM", 143
+			if sig == os.Interrupt {
+				name, code = "SIGINT", 130
+			}
+			log.Warn("second signal, exiting", "signal", name)
+			os.Exit(code)
+		}
+	}
+}
+
 func main() {
 	// main prints the error itself because the logger is created inside run.
 	if err := run(context.Background(), os.Args[1:], nil); err != nil {
@@ -38,17 +65,22 @@ func main() {
 }
 
 // run loads the config named in args, starts the load balancer and blocks
-// until ctx is canceled or SIGINT/SIGTERM arrives, then drains. onListening,
-// if non-nil, receives the listener's address once it accepts connections;
-// tests use it to learn the port chosen for "127.0.0.1:0".
+// until ctx is canceled or SIGINT/SIGTERM arrives, then drains. A second
+// SIGINT or SIGTERM exits the process with 130 or 143 (ARCHITECTURE.md §8).
+// onListening, if non-nil, receives the listener's address once it accepts
+// connections; tests use it to learn the port chosen for "127.0.0.1:0".
 func run(ctx context.Context, args []string, onListening func(net.Addr)) error {
-	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	// Restore default signal handling as soon as the first signal (or any
-	// cancel) arrives, so a second Ctrl-C kills instead of waiting out the drain.
-	context.AfterFunc(ctx, stop)
-
+	// One registration for the whole of run, made before anything can receive
+	// a signal, so no second signal is dropped. signal.Stop would restore the
+	// inherited disposition, which may be "ignore" for SIGINT.
+	sigs := make(chan os.Signal, 2)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	log := newLogger()
+	quit, watcherDone := make(chan struct{}), make(chan struct{})
+	go func() { defer close(watcherDone); watchSignals(sigs, quit, cancel, log) }()
+	defer func() { signal.Stop(sigs); close(quit); <-watcherDone }()
 
 	path, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
