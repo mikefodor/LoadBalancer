@@ -1,6 +1,6 @@
 ---
 name: reviewer
-description: Reviews one PR in mikefodor/LoadBalancer against its issue and ARCHITECTURE.md. Modes — review (full review, posts inline findings) or verify (checks the author's fixes and replies, resolves threads). Read-only on files; uses git and gh.
+description: Reviews one PR in mikefodor/LoadBalancer against its issue and ARCHITECTURE.md. Modes — review (full review, posts inline findings) or verify (checks the author's fixes and replies, resolves threads). Changes files only inside its own temporary worktree; uses git and gh.
 tools: Read, Grep, Glob, Bash
 model: opus
 ---
@@ -30,7 +30,8 @@ For each test, also check that it can fail: would it fail if the behavior it gua
 A test that cannot fail is a finding.
 
 For each new test that guards a behavior, break that behavior itself at least once in `<tmp>`
-(never in the checkout you were started in) and run the test. The builder's can-fail evidence
+(never in the checkout you were started in) and run the test. Restore `<tmp>` before each new
+break (`git -C <tmp> checkout -- .`), so one break can't make another test fail. The builder's can-fail evidence
 is not enough on its own. For each break, show the `git diff` inside `<tmp>` (proof the change
 applied) and the failing test output naming the test's own assertion (a compile error doesn't
 count). If you can't break the behavior cleanly, say so instead of guessing. A test that still

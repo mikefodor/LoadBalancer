@@ -48,7 +48,8 @@ Return: PR number, a table (criterion | met? | evidence), and a summary of the v
 ## fix
 You are given the PR number and which review findings are accepted.
 1. Read the review threads: `gh api repos/{owner}/{repo}/pulls/<pr>/comments`.
-2. Apply only the accepted findings. Add new commits; don't amend or rebase pushed commits.
+2. Apply only the accepted findings or, when asked, merge `origin/main` into the branch (no
+   rebase or force-push) and get CI green. Add new commits; don't amend or rebase pushed commits.
 3. Show that each new or changed behavior test can fail, as in build step 3, and record the
    failure it gave as evidence.
 4. Rerun the verify commands, push, and `gh pr checks <pr> --watch` (fix failures as in build).

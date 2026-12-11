@@ -25,8 +25,7 @@ concurrency-heavy or integration work).
 ## Before starting
 - Each issue must be labeled `status:ready`, and the checkout must be clean on an up-to-date
   `main`. If not, stop and say why.
-- If you cannot use worktree isolation, or cannot apply a builder model the user named, stop and
-  tell the user before starting anything.
+- If you cannot use worktree isolation, stop and tell the user before starting anything.
 
 ## Asking the user for decisions
 - Number every item with its issue: `#<issue>-1`, `#<issue>-2`, ...
@@ -64,7 +63,8 @@ no reviewer gives a second run). Show a table: criterion | met? | evidence.
 
 ## 2. Build
 Start a builder per issue: a NEW `implementer` in build mode, with worktree isolation,
-following the approved plan comment.
+following the approved plan comment. If the user named a builder model at plan approval and you
+cannot apply it, stop and tell the user before starting the build.
 
 With several issues, run the builds at the same time. Give a one-line update when each PR is open
 and CI is green.
@@ -124,7 +124,7 @@ at a time.
 
 ## After each merge
 Run `git tidy-merge` and report anything it lists under "kept". With other PRs still open, check
-whether each now conflicts with `main`; if one does, continue its builder to merge `origin/main`
+whether each now conflicts with `main`; if one does, continue its builder (`implementer`, fix mode) to merge `origin/main`
 into its branch (no rebase or force-push) and get CI green again. When all PRs are merged, start
 `issue-unblocker` and show its report.
 
