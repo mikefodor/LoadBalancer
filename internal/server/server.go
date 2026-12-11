@@ -212,20 +212,9 @@ func Run(ctx context.Context, ln net.Listener, h http.Handler, opts Options) err
 	srv.ConnState = tr.connState
 	tl := &trackingListener{Listener: ln, onFirstRead: hooks.onFirstRead}
 
-	// Set only after cancel, right before Run closes the listener itself;
-	// Serve's error is then expected and reported as nil.
-	var closedByUs atomic.Bool
 	// Buffered so the serve goroutine can always report and exit.
 	serveErr := make(chan error, 1)
-	go func() {
-		err := srv.Serve(tl)
-		if closedByUs.Load() {
-			// A real Accept failure racing with our close is dropped too:
-			// lb is stopping anyway.
-			err = nil
-		}
-		serveErr <- err
-	}()
+	go func() { serveErr <- srv.Serve(tl) }()
 
 	select {
 	case err := <-serveErr:
@@ -249,8 +238,9 @@ func Run(ctx context.Context, ln net.Listener, h http.Handler, opts Options) err
 	// Step 2: stop accepting. Once Serve has returned, every accepted
 	// connection has had its StateNew hook, so step 4 can't miss one.
 	tr.draining.Store(true)
-	closedByUs.Store(true)
 	_ = tl.Close()
+	// After our own close, Serve's error is expected and discarded. A real
+	// Accept failure racing with that close is dropped too: lb is stopping.
 	<-serveErr
 
 	// Step 3: no SetKeepAlivesEnabled(false) or Shutdown yet. Both close
