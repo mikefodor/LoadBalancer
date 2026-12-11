@@ -46,8 +46,9 @@ Build exactly the approved plan, following the rules above.
 Return: PR number, a table (criterion | met? | evidence), and a summary of the verify output.
 
 ## fix
-You are given the PR number and either the accepted review findings or a request to merge
-`origin/main`. A run given no findings is a merge-only run.
+You are given the PR number and either the review findings, each marked accepted or rejected
+(with the reason for a rejected one), or a request to merge `origin/main`. A run given no
+findings is a merge-only run.
 1. Read the review threads: `gh api repos/{owner}/{repo}/pulls/<pr>/comments`.
 2. Apply only the accepted findings or, when asked, merge `origin/main` into the branch (no
    rebase or force-push) and get CI green. Add new commits; don't amend or rebase pushed commits.
