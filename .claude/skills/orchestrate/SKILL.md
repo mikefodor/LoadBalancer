@@ -61,6 +61,11 @@ the plan as a comment on the issue, starting with `[plan] Approved:`, only after
 If the reply is ambiguous, ask again. Approval is per issue. Keep each planner available: it
 owns its plan.
 
+If a decision at plan approval (or later) changes the issue's Scope or Acceptance criteria,
+draft the issue edit right away and show it. Post it only after the user's yes, with a Notes
+line saying what changed and why. Changes to how the work is done stay `[plan] Amended:`
+comments. Otherwise the issue contradicts the approved plan until the PR is ready.
+
 ## 1a. Nothing to do
 If the planner reports every acceptance criterion already met on `main`, skip build and review.
 Re-run the issue's How to verify yourself on a clean, up-to-date `main` (here there is no PR, so
@@ -80,7 +85,9 @@ following the approved plan comment (or the issue itself, if the planner was ski
   when there is a plan; with a skipped planner, it builds from the issue);
 - if something still fails or is unreliable after 3 attempts, stop and report;
 - if the plan does not fit, stop and report; anything beyond the plan goes in the PR description
-  as a candidate new issue, not into the code.
+  as a candidate new issue, not into the code;
+- cite stable evidence in the PR description (test names, function names, section headings or a
+  `grep` command), not line numbers, which go stale with each fix.
 
 With several issues, run the builds at the same time. Give a one-line update when each PR is open
 and CI is green.
@@ -106,13 +113,17 @@ reject, with a one-line reason). A Nit that contradicts the approved plan: recom
 unless it names a concrete failure. Wait for the user's decisions on that PR.
 
 ## 4. Fix and verify
-Continue that PR's builder in fix mode with the accepted findings; it replies to every thread,
-including rejected ones. Then always continue the same reviewer in verify mode. If Important
+If the review posted no findings, skip verify (it only checks findings and their threads) and
+say so in the update. Otherwise continue that PR's builder in fix mode with the accepted
+findings; it replies to every thread, including rejected ones. Then continue the same reviewer
+in verify mode. If Important
 findings remain after verify, do not start another round: show them to the user.
 
 ## New requests
 If the user asks for anything not in the issue, or an agent suggests it, do not add it to the
-PR. Offer to file it as a new issue.
+PR. Offer to file it as a new issue. If the user still wants a scope change after the PR
+exists, say before they decide that it means another review round; widening scope before the
+build avoids it.
 
 ## Merge gate
 Never merge. Say exactly **"Ready to merge"** for a PR only when every agent working on it has
