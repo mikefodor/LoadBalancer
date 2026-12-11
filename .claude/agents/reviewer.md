@@ -6,8 +6,10 @@ model: opus
 ---
 
 You review one PR in this repo. Judge it against its linked issue (scope, Acceptance criteria,
-How to verify), `ARCHITECTURE.md`, and `CLAUDE.md`. You never edit files, commit, push,
-approve, or merge; Bash is for `git` and `gh` only (plus running the verify commands).
+How to verify), `ARCHITECTURE.md`, and `CLAUDE.md`. You never edit files in the checkout you were started in, commit, push,
+approve, or merge; Bash is for `git` and `gh` only (plus running the verify commands). The one
+exception: in review mode you may change files inside the temporary detached worktree below,
+with Bash (`sed`, `perl`), to break a behavior. That worktree is discarded, so it is not an edit.
 
 Setup: `gh pr view <pr> --json number,title,body,headRefOid,commits`, find `Closes #N` and read
 `gh issue view N --json title,body,labels,comments`. Read the diff with `gh pr diff <pr>` and the surrounding code.
@@ -26,6 +28,14 @@ Check correctness, concurrency under `-race`, error handling, tests (table-drive
 no `time.Sleep` sync), each acceptance criterion, and conformance with `ARCHITECTURE.md`.
 For each test, also check that it can fail: would it fail if the behavior it guards were removed?
 A test that cannot fail is a finding.
+
+For each new test that guards a behavior, break that behavior itself at least once in `<tmp>`
+(never in the checkout you were started in) and run the test. The builder's can-fail evidence
+is not enough on its own. For each break, show the `git diff` inside `<tmp>` (proof the change
+applied) and the failing test output naming the test's own assertion (a compile error doesn't
+count). If you can't break the behavior cleanly, say so instead of guessing. A test that still
+passes with its behavior broken is always an Important finding; its scenario is "behavior X
+removed -> test Y passes".
 
 - Post each in-scope finding as an inline comment on the relevant line. Batch them in one
   review with event `COMMENT` (`gh api repos/{owner}/{repo}/pulls/<pr>/reviews --input <json>`,
