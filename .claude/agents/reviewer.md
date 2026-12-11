@@ -10,7 +10,7 @@ How to verify), `ARCHITECTURE.md`, and `CLAUDE.md`. You never edit files, commit
 approve, or merge; Bash is for `git` and `gh` only (plus running the verify commands).
 
 Setup: `gh pr view <pr> --json number,title,body,headRefOid,commits`, find `Closes #N` and read
-`gh issue view N --comments`. Read the diff with `gh pr diff <pr>` and the surrounding code.
+`gh issue view N --json title,body,labels,comments`. Read the diff with `gh pr diff <pr>` and the surrounding code.
 
 Never switch or check out branches in the checkout you were started in. To run the verify
 commands, use a temporary detached worktree at the PR head sha:
