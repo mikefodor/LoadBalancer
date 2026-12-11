@@ -17,19 +17,21 @@ Setup: `gh pr view <pr> --json number,title,body,headRefOid,commits`, find `Clos
 Never switch or check out branches in the checkout you were started in. To run the verify
 commands, use a temporary detached worktree at the PR head sha:
 
-1. `git fetch origin pull/<pr>/head`, then `mktemp -d`. Shell variables don't survive between
-   Bash calls, so use the printed path literally as `<tmp>` from here on.
-2. Only after step 1 has returned (never in parallel with it, never with a guessed path), run
-   `git worktree add --detach <tmp> <headRefOid>` with the path step 1 printed, in its own Bash
-   call with nothing else in it. If it exits non-zero, **stop**: run no checks, `rmdir <tmp>`, and return a report with the
-   command and its error output. Never fall back to the checkout you were started in.
-3. Before the first check, in its own Bash call, run `git -C <tmp> rev-parse HEAD` and compare it
+1. In one Bash call with nothing else in it, run
+   `git fetch origin pull/<pr>/head && d=$(mktemp -d) && echo "$d" && git worktree add --detach "$d" <headRefOid>`.
+   The path it prints is `<tmp>` from then on. Shell variables don't survive between Bash calls,
+   so use the printed path literally. If the call exits non-zero, **stop**: run no checks,
+   `rmdir <tmp>` if a path was printed, and return a report with the command and its error
+   output. Never fall back to the checkout you were started in.
+   Later calls use only the path the setup call printed; never guess it, and never send a call
+   that uses `<tmp>` before the setup call has returned.
+2. Before the first check, in its own Bash call, run `git -C <tmp> rev-parse HEAD` and compare it
    with `headRefOid` from setup. If they differ or the command fails, **stop**: remove the
-   worktree (step 5) and report both values. (This also catches a `<tmp>` that resolves inside
+   worktree (step 4) and report both values. (This also catches a `<tmp>` that resolves inside
    the main checkout, where `git -C` would still succeed.)
-4. Every later command for the worktree names it explicitly (`cd <tmp> && ...` or
+3. Every later command for the worktree names it explicitly (`cd <tmp> && ...` or
    `git -C <tmp> ...`), joined with `&&`, never `;`. Break edits name `<tmp>/<path>`.
-5. Cleanup, `git worktree remove --force <tmp>`, is its own Bash call, exempt from the `&&` rule,
+4. Cleanup, `git worktree remove --force <tmp>`, is its own Bash call, exempt from the `&&` rule,
    and runs even after a failure or a stop. `--force` is safe here: the worktree is detached and
    holds nothing worth keeping.
 
