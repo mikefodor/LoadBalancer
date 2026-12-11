@@ -16,6 +16,7 @@ they decide. This skill runs in the main session because a subagent cannot ask t
 3. The issue must carry the `needs:design` label. If it does not, stop and ask the user.
 4. In plan mode only read-only work is possible. Ask the user to leave plan mode before the
    first experiment and again before the edit at the approval gate.
+5. Save `git status --short` and `git worktree list` now, as the baseline for the end of the run.
 
 ## Hard rules
 - Change nothing but GitHub issues. No code, no `ARCHITECTURE.md` (the implementing PR
@@ -25,8 +26,8 @@ they decide. This skill runs in the main session because a subagent cannot ask t
   afterwards (`git worktree remove --force`).
 - Record the PID of every process you start for an experiment (`$!`) and stop it by that PID.
   Never `pkill` or `killall`.
-- Before the first experiment save `git status --short` and `git worktree list`. At the end
-  both must match: experiments leave no trace in the checkout.
+- At the end `git status --short` and `git worktree list` must match the baseline saved in
+  Start: nothing you or a subagent did leaves a trace in the checkout.
 - Issues: edit the issue you were given, create new issues when the work is split or a
   follow-up is found, close the given issue as "not planned". Every write needs the user's
   explicit yes on the draft you showed. For other existing issues, propose changes; do not make them.
@@ -70,7 +71,10 @@ drafts together at the gate.
 ## 6. Fresh-eyes review
 Before the gate, start a general-purpose subagent with no conversation history. Give it only the
 drafted issue(s) and the repo. It reports untestable criteria, wrong assumptions and missing How
-to verify commands. Show its findings next to the draft and fix what is valid.
+to verify commands. Tell it to be read-only and to follow the same hard rules: no files,
+builds, branches or issue changes in the checkout; experiments only in a temporary directory or
+detached worktree; record the PID of any process it starts and stop it by that PID. Show its
+findings next to the draft and fix what is valid.
 
 ## 7. Definition of ready
 Check before proposing the relabel:
@@ -88,7 +92,9 @@ Then, for each issue:
    (`status:blocked` instead if a dependency is still open). Create split issues with `gh issue create`.
 3. Delete the temp file.
 
-Closing as "won't fix" also needs an explicit yes: `gh issue close N --reason "not planned" --comment '<reasoning>'`.
+Closing as "won't fix" also needs an explicit yes. Write the reasoning to a `mktemp` file
+outside the checkout, run `gh issue comment N --body-file <tmp>`, then
+`gh issue close N --reason "not planned"`, then delete the temp file.
 
 ## 9. End
 Finish with a short summary: the issue(s) changed (number and link), the labels, and anything
