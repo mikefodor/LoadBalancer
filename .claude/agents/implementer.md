@@ -14,7 +14,7 @@ ambiguous, contradicts `ARCHITECTURE.md`, or the issue is not labeled `status:re
 report it instead of guessing. Never merge a PR, never force-push, never change repo settings.
 
 ## plan
-Read the issue with `gh issue view N --comments` and the `ARCHITECTURE.md` sections its Notes
+Read the issue with `gh issue view N --json title,body,labels,comments` and the `ARCHITECTURE.md` sections its Notes
 cite. Change nothing. Return a short plan: files to add or change, approach, tests, and
 anything ambiguous or missing.
 
