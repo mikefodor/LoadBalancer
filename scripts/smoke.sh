@@ -167,8 +167,15 @@ write_config() {
 # Sets PID_A or PID_B.
 start_backend() {
 	local name=$1 port=$2 pid
+	# Ctrl-C signals the terminal's whole foreground process group. With job
+	# control on, the backend gets its own group, so only lb gets SIGINT and the
+	# backends keep serving while lb drains; cleanup stops them after lb exits.
+	# Ignoring SIGINT would not help: Go's signal.NotifyContext re-enables it.
+	# Keep the window this small: with -m on, every command gets its own group.
+	set -m
 	"$WORK/demo-backend" -addr "127.0.0.1:$port" -name "$name" 2>"$WORK/$name.log" &
 	pid=$!
+	set +m
 	if [ "$name" = a ]; then PID_A=$pid; else PID_B=$pid; fi
 	wait_for "$WAIT_SECS" logged_or_dead "$name" "listening on" "$pid" || true
 	if ! { logged "$name" "listening on" && alive "$pid"; }; then

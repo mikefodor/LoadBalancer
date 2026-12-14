@@ -29,11 +29,12 @@ Try:     curl -si http://127.0.0.1:8080/
 ```
 
 `curl -s http://127.0.0.1:8080/` answers `a`, then `b`, then `a`, and so on. Stop a backend's
-process to watch failover in the lb log (`backend is unhealthy`). Ctrl-C stops everything. The script
+process to watch failover in the lb log (`backend is unhealthy`). The backends run in their own process
+groups, so Ctrl-C reaches only lb, and they keep serving while it drains. The script
 waits for lb to finish draining (up to `WAIT_SECS`); lb's `shutdown started` and `drained` lines
-show once, in the live log, followed by `lb exited with 0`. Then it stops the backends. It still
+show once, in the live log, followed by `lb exited with 0`. Then it stops the backends (after lb exits). It still
 exits 130 after Ctrl-C (143 after SIGTERM), whatever lb's own exit code was. A second Ctrl-C while
-it waits reaches lb too, because lb is in the terminal's process group: lb logs `second signal,
+it waits reaches lb too, because lb stays in the terminal's process group: lb logs `second signal,
 exiting` and usually exits 130 on its own (`lb exited with 130`). The script's SIGKILL stays as
 the backstop: a second Ctrl-C (or a SIGTERM) to the script kills lb with SIGKILL at once if it is
 still running (`lb exited with 137`), then the script finishes its cleanup.
@@ -93,3 +94,6 @@ Then `curl -si http://127.0.0.1:8080/` from a fourth. Ctrl-C each to stop it.
 - **Build fails:** `check` prints `FAIL: build`; run `go build ./...` to see the error.
 - **Failover times out:** the lb log (printed on failure) shows the health probes; check that
   `examples/lb.json` still has a short `interval` and `fall`.
+- **Backends left running:** if the script is killed without its cleanup (for example `kill -9`),
+  the backends can keep running and hold their ports, because they are in their own process
+  groups. Find them with `pgrep -fl 'lb-smoke\.'`, then stop them with `kill <pid>`.
