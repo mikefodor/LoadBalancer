@@ -35,9 +35,10 @@ for lb to finish draining (up to `WAIT_SECS`); lb's `shutdown started` and `drai
 once, in the live log, followed by `lb exited with 0`. Then it stops the backends. It still exits
 130 after Ctrl-C (143 after SIGTERM), whatever lb's own exit code was. A second Ctrl-C while it
 waits reaches lb too, because lb stays in the terminal's process group: lb logs `second signal,
-exiting` and usually exits 130 on its own (`lb exited with 130`). The script's SIGKILL stays as the
-backstop: a second Ctrl-C (or a SIGTERM) to the script kills lb with SIGKILL at once if it is still
-running (`lb exited with 137`), then the script finishes its cleanup.
+exiting` and exits 130 on its own (`lb exited with 130`), unless the script's SIGKILL reaches it
+first (`lb exited with 137`). The script's SIGKILL stays as the backstop: a second Ctrl-C (or a
+SIGTERM) to the script kills lb with SIGKILL at once if it is still running (`lb exited with
+137`), then the script finishes its cleanup.
 
 ## `scripts/smoke.sh check`
 
