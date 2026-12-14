@@ -29,15 +29,15 @@ Try:     curl -si http://127.0.0.1:8080/
 ```
 
 `curl -s http://127.0.0.1:8080/` answers `a`, then `b`, then `a`, and so on. Stop a backend's
-process to watch failover in the lb log (`backend is unhealthy`). The backends run in their own process
-groups, so Ctrl-C reaches only lb, and they keep serving while it drains. The script
-waits for lb to finish draining (up to `WAIT_SECS`); lb's `shutdown started` and `drained` lines
-show once, in the live log, followed by `lb exited with 0`. Then it stops the backends (after lb exits). It still
-exits 130 after Ctrl-C (143 after SIGTERM), whatever lb's own exit code was. A second Ctrl-C while
-it waits reaches lb too, because lb stays in the terminal's process group: lb logs `second signal,
-exiting` and usually exits 130 on its own (`lb exited with 130`). The script's SIGKILL stays as
-the backstop: a second Ctrl-C (or a SIGTERM) to the script kills lb with SIGKILL at once if it is
-still running (`lb exited with 137`), then the script finishes its cleanup.
+process to watch failover in the lb log (`backend is unhealthy`). The backends run in their own
+process groups, so Ctrl-C reaches only lb, and they keep serving while it drains. The script waits
+for lb to finish draining (up to `WAIT_SECS`); lb's `shutdown started` and `drained` lines show
+once, in the live log, followed by `lb exited with 0`. Then it stops the backends. It still exits
+130 after Ctrl-C (143 after SIGTERM), whatever lb's own exit code was. A second Ctrl-C while it
+waits reaches lb too, because lb stays in the terminal's process group: lb logs `second signal,
+exiting` and usually exits 130 on its own (`lb exited with 130`). The script's SIGKILL stays as the
+backstop: a second Ctrl-C (or a SIGTERM) to the script kills lb with SIGKILL at once if it is still
+running (`lb exited with 137`), then the script finishes its cleanup.
 
 ## `scripts/smoke.sh check`
 
